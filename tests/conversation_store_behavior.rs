@@ -11,7 +11,8 @@ use std::{
 };
 
 use atlas_agentic::conversations::{
-    ActivityTurn, ConversationId, ConversationMessage, ConversationStore, MessageRole,
+    ActivityTurn, ConversationId, ConversationMessage, ConversationMetadata, ConversationStore,
+    MessageRole,
 };
 use atlas_agentic::permissions::PermissionMode;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -35,6 +36,72 @@ fn activity_turn(id: &str) -> ActivityTurn {
 
 fn read_index(root: &std::path::Path) -> Value {
     serde_json::from_str(&fs::read_to_string(root.join("conversations.json")).unwrap()).unwrap()
+}
+
+fn saved_path(root: &std::path::Path, id: &ConversationId) -> PathBuf {
+    atlas_agentic::sessions::SessionStore::new(
+        root,
+        atlas_agentic::observability::ObservabilityConfig::default().session,
+    )
+    .unwrap()
+    .find(id)
+    .unwrap()
+    .unwrap()
+}
+
+fn legacy_turn(
+    root: &std::path::Path,
+    user: &str,
+    answer: &str,
+    activity: Option<&str>,
+) -> ConversationMetadata {
+    let now = Utc::now();
+    let metadata = ConversationMetadata {
+        id: ConversationId::new(),
+        title: FALLBACK_TITLE.into(),
+        title_attempted: false,
+        created_at: now,
+        updated_at: now,
+        message_count: 2,
+        workspace_path: None,
+        permission_mode: None,
+    };
+    fs::create_dir_all(root.join("conversations")).unwrap();
+    fs::write(
+        root.join("conversations.json"),
+        serde_json::to_vec(&json!({"version":1,"conversations":[metadata]})).unwrap(),
+    )
+    .unwrap();
+    let mut file = fs::File::create(
+        root.join("conversations")
+            .join(format!("{}.jsonl", metadata.id)),
+    )
+    .unwrap();
+    for (role, content) in [(MessageRole::User, user), (MessageRole::Assistant, answer)] {
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&ConversationMessage {
+                role,
+                content: content.to_owned(),
+                created_at: now
+            })
+            .unwrap()
+        )
+        .unwrap();
+    }
+    if let Some(id) = activity {
+        fs::create_dir_all(root.join("activities")).unwrap();
+        let mut turn = activity_turn(id);
+        turn.assistant_message_index = 1;
+        fs::write(
+            root.join("activities")
+                .join(format!("{}.jsonl", metadata.id)),
+            format!("{}\n", serde_json::to_string(&turn).unwrap()),
+        )
+        .unwrap();
+    }
+    metadata
 }
 
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -71,7 +138,7 @@ fn store_failing_index_publication(
 }
 
 #[test]
-fn create_turn_writes_versioned_index_and_two_jsonl_messages() {
+fn create_turn_writes_only_the_dated_session() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
 
@@ -82,22 +149,26 @@ fn create_turn_writes_versioned_index_and_two_jsonl_messages() {
     assert_eq!(metadata.title, FALLBACK_TITLE);
     assert!(!metadata.title_attempted);
     assert_eq!(metadata.message_count, 2);
-    assert_eq!(metadata.created_at, metadata.updated_at);
+    assert!(metadata.created_at <= metadata.updated_at);
     assert_eq!(metadata.workspace_path, None);
     assert_eq!(metadata.permission_mode, None);
 
-    let index = read_index(data.path());
-    assert_eq!(index["version"], 1);
-    assert_eq!(index["conversations"].as_array().unwrap().len(), 1);
-    assert_eq!(index["conversations"][0]["id"], metadata.id.to_string());
-
-    let history_path = data
-        .path()
-        .join("conversations")
-        .join(format!("{}.jsonl", metadata.id));
-    let raw_history = fs::read_to_string(&history_path).unwrap();
-    assert_eq!(raw_history.lines().count(), 2);
-    assert!(!raw_history.contains("first line\nsecond line"));
+    for old in [
+        "conversations.json",
+        "conversations",
+        "activities",
+        "memory",
+        "sessions/index.json",
+    ] {
+        assert!(!data.path().join(old).exists(), "{old} must not be created");
+    }
+    let sessions = atlas_agentic::sessions::SessionStore::new(
+        data.path(),
+        atlas_agentic::observability::ObservabilityConfig::default().session,
+    )
+    .unwrap();
+    let path = sessions.find(&metadata.id).unwrap().unwrap();
+    assert!(path.is_file());
 
     let conversation = store.load(&metadata.id).unwrap();
     assert_eq!(conversation.metadata, metadata);
@@ -138,11 +209,7 @@ fn successful_turn_persists_and_loads_ordered_activity() {
             .collect::<Vec<_>>(),
         vec![("turn-1", 1), ("turn-2", 3)]
     );
-    let path = data
-        .path()
-        .join("activities")
-        .join(format!("{}.jsonl", metadata.id));
-    assert_eq!(fs::read_to_string(path).unwrap().lines().count(), 2);
+    assert!(!data.path().join("activities").exists());
 }
 
 #[test]
@@ -172,9 +239,7 @@ fn tool_free_turn_persists_an_empty_activity_batch_for_association() {
 fn activity_batch_beyond_durable_message_count_is_ignored() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store
-        .create_turn_with_activity("user", "assistant", None, None, activity_turn("durable"))
-        .unwrap();
+    let metadata = legacy_turn(data.path(), "user", "assistant", Some("durable"));
     let path = data
         .path()
         .join("activities")
@@ -193,9 +258,7 @@ fn activity_batch_beyond_durable_message_count_is_ignored() {
 fn later_turn_does_not_revive_a_crash_orphaned_activity_batch() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store
-        .create_turn_with_activity("user", "assistant", None, None, activity_turn("durable"))
-        .unwrap();
+    let metadata = legacy_turn(data.path(), "user", "assistant", Some("durable"));
     let path = data
         .path()
         .join("activities")
@@ -231,44 +294,34 @@ fn later_turn_does_not_revive_a_crash_orphaned_activity_batch() {
 #[test]
 fn activity_write_failure_leaves_messages_and_metadata_unchanged() {
     let data = tempdir().unwrap();
-    fs::create_dir_all(data.path()).unwrap();
-    fs::write(data.path().join("activities"), "blocks the directory").unwrap();
-    let store = ConversationStore::at(data.path().to_path_buf());
-
-    let error = store
-        .create_turn_with_activity("user", "assistant", None, None, activity_turn("blocked"))
-        .unwrap_err();
-
-    assert!(error.contains("activities"), "{error}");
-    assert!(!data.path().join("conversations.json").exists());
-    assert_eq!(
-        fs::read_dir(data.path().join("conversations"))
-            .unwrap()
-            .count(),
-        0
-    );
+    let store = store_failing_index_publication(data.path(), 2);
+    let created = store.create_turn("saved", "answer").unwrap();
+    let before = store.load(&created.id).unwrap();
+    assert!(store
+        .append_turn_with_activity(
+            &created.id,
+            "new",
+            "answer",
+            None,
+            None,
+            activity_turn("failed")
+        )
+        .is_err());
+    assert_eq!(store.load(&created.id).unwrap(), before);
 }
 
 #[test]
 fn delete_moves_activity_to_trash_when_present() {
     let data = tempdir().unwrap();
-    let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store
-        .create_turn_with_activity("user", "assistant", None, None, activity_turn("turn"))
+    let store = ConversationStore::at(data.path().into());
+    let created = store
+        .create_turn_with_activity("user", "answer", None, None, activity_turn("old-turn"))
         .unwrap();
-    let source = data
-        .path()
-        .join("activities")
-        .join(format!("{}.jsonl", metadata.id));
-
-    store.delete(&metadata.id).unwrap();
-
+    let source = saved_path(data.path(), &created.id);
+    let before = fs::read(&source).unwrap();
+    let archive = store.delete(&created.id).unwrap();
     assert!(!source.exists());
-    assert!(data
-        .path()
-        .join("trash")
-        .join(format!("{}.activity.jsonl", metadata.id))
-        .is_file());
+    assert_eq!(fs::read(archive).unwrap(), before);
 }
 
 #[test]
@@ -287,7 +340,7 @@ fn delete_without_activity_remains_compatible() {
 fn version_one_index_without_workspace_path_loads_as_unassigned() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store.create_turn("user", "assistant").unwrap();
+    let metadata = legacy_turn(data.path(), "user", "assistant", None);
     let path = data.path().join("conversations.json");
     let mut index = read_index(data.path());
     index["conversations"][0]
@@ -461,7 +514,7 @@ fn workspace_validation_rejects_non_utf8_paths() {
         .join(PathBuf::from(std::ffi::OsString::from_vec(vec![
             b'w', 0xff,
         ])));
-    fs::create_dir(&path).unwrap();
+    // Some Unix filesystems cannot create names with invalid Unicode.
     let store = ConversationStore::at(data.path().join("data"));
 
     let error = store
@@ -486,8 +539,8 @@ fn from_user_data_prefers_atlas_data_dir_override() {
         Some(value) => env::set_var("ATLAS_DATA_DIR", value),
         None => env::remove_var("ATLAS_DATA_DIR"),
     }
-    result.unwrap();
-    assert!(data.path().join("conversations.json").is_file());
+    let created = result.unwrap();
+    assert!(saved_path(data.path(), &created.id).is_file());
 }
 
 #[test]
@@ -618,10 +671,7 @@ fn delete_moves_history_to_trash_and_removes_metadata() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
     let metadata = store.create_turn("user", "assistant").unwrap();
-    let original = data
-        .path()
-        .join("conversations")
-        .join(format!("{}.jsonl", metadata.id));
+    let original = saved_path(data.path(), &metadata.id);
 
     let trashed = store.delete(&metadata.id).unwrap();
 
@@ -629,7 +679,7 @@ fn delete_moves_history_to_trash_and_removes_metadata() {
         trashed,
         data.path()
             .join("trash")
-            .join(format!("{}.jsonl", metadata.id))
+            .join(format!("{}.session", metadata.id))
     );
     assert!(!original.exists());
     assert!(trashed.is_file());
@@ -703,7 +753,7 @@ fn concurrent_appends_write_complete_non_interleaved_lines() {
 fn append_preserves_a_complete_final_record_without_a_newline() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store.create_turn("first user", "first assistant").unwrap();
+    let metadata = legacy_turn(data.path(), "first user", "first assistant", None);
     let history_path = data
         .path()
         .join("conversations")
@@ -727,7 +777,7 @@ fn append_preserves_a_complete_final_record_without_a_newline() {
 fn load_waits_for_a_partial_append_to_finish_under_the_store_lock() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store.create_turn("first user", "first assistant").unwrap();
+    let metadata = legacy_turn(data.path(), "first user", "first assistant", None);
     let history_path = data
         .path()
         .join("conversations")
@@ -781,10 +831,7 @@ fn load_waits_for_an_in_flight_delete_to_restore_or_publish() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
     let metadata = store.create_turn("user", "assistant").unwrap();
-    let history_path = data
-        .path()
-        .join("conversations")
-        .join(format!("{}.jsonl", metadata.id));
+    let history_path = saved_path(data.path(), &metadata.id);
     let trash_dir = data.path().join("trash");
     fs::create_dir(&trash_dir).unwrap();
     let trash_path = trash_dir.join(format!("{}.jsonl", metadata.id));
@@ -818,71 +865,31 @@ fn load_waits_for_an_in_flight_delete_to_restore_or_publish() {
 }
 
 #[test]
-fn failed_delete_publication_rolls_back_for_load_and_retry() {
+fn failed_archive_keeps_session_for_load_and_retry() {
     let data = tempdir().unwrap();
-    let store = store_failing_index_publication(data.path(), 2);
-    let metadata = store.create_turn("user", "assistant").unwrap();
-    let history_path = data
-        .path()
-        .join("conversations")
-        .join(format!("{}.jsonl", metadata.id));
-    let trash_path = data
-        .path()
-        .join("trash")
-        .join(format!("{}.jsonl", metadata.id));
-
-    let error = store.delete(&metadata.id).unwrap_err();
-
-    assert!(
-        error.contains("injected index publication failure"),
-        "{error}"
-    );
-    assert!(error.contains("deletion rolled back"), "{error}");
-    assert!(history_path.is_file());
-    assert!(!trash_path.exists());
-    assert_eq!(store.load(&metadata.id).unwrap().messages.len(), 2);
-
-    let retried_path = store.delete(&metadata.id).unwrap();
-    assert_eq!(retried_path, trash_path);
-    assert!(retried_path.is_file());
+    let store = ConversationStore::at(data.path().into());
+    let created = store.create_turn("user", "answer").unwrap();
+    let original = saved_path(data.path(), &created.id);
+    fs::write(data.path().join("trash"), "blocks archive").unwrap();
+    assert!(store.delete(&created.id).is_err());
+    assert!(original.is_file());
+    assert_eq!(store.load(&created.id).unwrap().messages.len(), 2);
+    fs::remove_file(data.path().join("trash")).unwrap();
+    assert!(store.delete(&created.id).unwrap().is_file());
     assert!(store.list().unwrap().is_empty());
 }
 
 #[test]
-fn failed_create_publication_preserves_completed_history_with_actionable_error() {
+fn failed_create_publication_leaves_no_partial_chat() {
     let data = tempdir().unwrap();
     let store = store_failing_index_publication(data.path(), 1);
-
     let error = store
         .create_turn("saved user", "saved assistant")
         .unwrap_err();
-
     assert!(
         error.contains("injected index publication failure"),
         "{error}"
     );
-    assert!(
-        error.contains("conversation history preserved at"),
-        "{error}"
-    );
-    let history_paths = fs::read_dir(data.path().join("conversations"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect::<Vec<_>>();
-    assert_eq!(history_paths.len(), 1);
-    assert!(
-        error.contains(&history_paths[0].display().to_string()),
-        "{error}"
-    );
-    let messages = fs::read_to_string(&history_paths[0])
-        .unwrap()
-        .lines()
-        .map(serde_json::from_str::<ConversationMessage>)
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
-    assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].content, "saved user");
-    assert_eq!(messages[1].content, "saved assistant");
     assert!(store.list().unwrap().is_empty());
 }
 
@@ -901,7 +908,7 @@ fn corrupt_index_error_names_index_path() {
 fn malformed_history_error_names_path_and_one_based_line() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store.create_turn("user", "assistant").unwrap();
+    let metadata = legacy_turn(data.path(), "user", "assistant", None);
     let history_path = data
         .path()
         .join("conversations")
@@ -933,7 +940,7 @@ fn malformed_history_error_names_path_and_one_based_line() {
 fn mutation_reconciles_stale_metadata_from_valid_history() {
     let data = tempdir().unwrap();
     let store = ConversationStore::at(data.path().to_path_buf());
-    let metadata = store.create_turn("one", "two").unwrap();
+    let metadata = legacy_turn(data.path(), "one", "two", None);
     let history_path = data
         .path()
         .join("conversations")
@@ -977,6 +984,172 @@ fn mutation_reconciles_stale_metadata_from_valid_history() {
     assert_eq!(store.load(&metadata.id).unwrap().metadata, reconciled);
     assert_eq!(
         read_index(data.path())["conversations"][0],
-        json!(reconciled)
+        json!(metadata),
+        "the original legacy index is retained"
     );
+    let published: Value =
+        serde_json::from_slice(&fs::read(saved_path(data.path(), &metadata.id)).unwrap()).unwrap();
+    assert_eq!(published["metadata"]["conversation"], json!(reconciled));
+}
+
+#[test]
+fn sidecar_only_import_keeps_tool_evidence_before_the_original_answer() {
+    use atlas_agentic::conversations::ActivityCollector;
+    let data = tempdir().unwrap();
+    let store = ConversationStore::at(data.path().to_owned());
+    let saved = legacy_turn(data.path(), "check original", "found it", Some("old-turn"));
+    let mut collector = ActivityCollector::new();
+    collector.tool_finished("read_file", true, "Checked file", "retained evidence");
+    let activity = collector.into_turn("old-turn", 1);
+    let path = data
+        .path()
+        .join("activities")
+        .join(format!("{}.jsonl", saved.id));
+    fs::write(path, serde_json::to_vec(&activity).unwrap()).unwrap();
+    let sessions = atlas_agentic::sessions::SessionStore::new(
+        data.path(),
+        atlas_agentic::observability::ObservabilityConfig::default().session,
+    )
+    .unwrap();
+    let staged = store
+        .stage_session(
+            &sessions,
+            Some(&saved.id),
+            None,
+            saved.created_at.fixed_offset(),
+        )
+        .unwrap();
+    let history = staged.model_history(None).unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].content, "check original");
+    assert!(history[1].content.contains("retained evidence"));
+    assert_eq!(history[2].content, "found it");
+}
+
+#[test]
+fn legacy_import_disambiguates_identical_unmarked_attempts_or_preserves_the_sources() {
+    use atlas_agentic::{observability::ObservabilityConfig, sessions::SessionStore};
+    for (first_status, tied) in [("failed", true), ("succeeded", false), ("succeeded", true)] {
+        let data = tempdir().unwrap();
+        let store = ConversationStore::at(data.path().to_owned());
+        let saved = legacy_turn(data.path(), "same task", "same answer", Some("sidecar"));
+        let sessions =
+            SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+        let journal = sessions
+            .open(Some(&saved.id), None, saved.created_at.fixed_offset())
+            .unwrap();
+        let first = journal.start_turn("same task").unwrap();
+        journal
+            .record(
+                &first,
+                "assistant",
+                json!({"status":"succeeded","content":"same answer"}),
+            )
+            .unwrap();
+        journal.finish_turn(&first, first_status).unwrap();
+        let second = journal.start_turn("same task").unwrap();
+        journal
+            .record(
+                &second,
+                "assistant",
+                json!({"status":"succeeded","content":"same answer"}),
+            )
+            .unwrap();
+        journal.finish_turn(&second, "succeeded").unwrap();
+        let path = journal.path().to_owned();
+        drop(journal);
+        let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for e in document["events"].as_array_mut().unwrap() {
+            e["timestamp"] = json!(if tied {
+                saved.created_at
+            } else if e["turnId"] == first {
+                saved.created_at - ChronoDuration::seconds(2)
+            } else {
+                saved.created_at
+            });
+        }
+        let before = serde_json::to_vec(&document).unwrap();
+        fs::write(&path, &before).unwrap();
+        let stage = store.stage_session(
+            &sessions,
+            Some(&saved.id),
+            None,
+            saved.created_at.fixed_offset(),
+        );
+        if tied && first_status == "succeeded" {
+            assert!(stage
+                .err()
+                .expect("indistinguishable turns need a visible import error")
+                .contains("ambiguous"));
+        } else {
+            let events = stage.unwrap().snapshot_events().unwrap();
+            let activity = events.iter().find(|e| e.kind == "legacy_activity").unwrap();
+            assert_eq!(
+                activity.turn_id, second,
+                "sidecar must be associated with the later committed attempt"
+            );
+        }
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn legacy_tool_results_remain_before_and_after_their_steering_input() {
+    use atlas_agentic::{
+        conversations::ActivityCollector, observability::ObservabilityConfig,
+        sessions::SessionStore,
+    };
+    let data = tempdir().unwrap();
+    let store = ConversationStore::at(data.path().to_owned());
+    let saved = legacy_turn(data.path(), "original", "final", Some("old-turn"));
+    let mut collector = ActivityCollector::new();
+    collector.tool_finished("read_file", true, "first tool", "before steering");
+    collector.tool_finished("read_file", true, "second tool", "after steering");
+    let mut activity = collector.into_turn("old-turn", 2);
+    activity.records[0].created_at = saved.created_at - ChronoDuration::seconds(1);
+    activity.records[1].created_at = saved.created_at + ChronoDuration::seconds(1);
+    fs::write(
+        data.path().join(format!("activities/{}.jsonl", saved.id)),
+        serde_json::to_vec(&activity).unwrap(),
+    )
+    .unwrap();
+    let messages = [
+        (MessageRole::User, "original", 0),
+        (MessageRole::User, "change the task", 0),
+        (MessageRole::Assistant, "final", 2),
+    ]
+    .into_iter()
+    .map(|(role, content, offset)| {
+        serde_json::to_string(&ConversationMessage {
+            role,
+            content: content.into(),
+            created_at: saved.created_at + ChronoDuration::seconds(offset),
+        })
+        .unwrap()
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::write(
+        data.path()
+            .join(format!("conversations/{}.jsonl", saved.id)),
+        messages,
+    )
+    .unwrap();
+    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let staged = store
+        .stage_session(
+            &sessions,
+            Some(&saved.id),
+            None,
+            saved.created_at.fixed_offset(),
+        )
+        .unwrap();
+    let history = staged.model_history(None).unwrap();
+    assert_eq!(history.len(), 5);
+    assert_eq!(history[0].content, "original");
+    assert!(history[1].content.contains("before steering"));
+    assert_eq!(history[2].content, "change the task");
+    assert!(history[3].content.contains("after steering"));
+    assert_eq!(history[4].content, "final");
+    assert_eq!(staged.conversation().unwrap().activities[0], activity);
 }

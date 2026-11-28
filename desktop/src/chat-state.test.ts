@@ -2158,3 +2158,22 @@ test("journal warnings preserve committed conversation identity and successful d
   expect(store.getState().errorMessage).toBe("Conversation saved; journal incomplete");
   expect(store.getState().messages.at(-1)?.content).toBe("saved answer");
 });
+
+test("saved interrupted work retains its conversation identity and pauses the queue", async () => {
+  const api = new FakeApi();
+  const pending = deferred<ConversationAskResult>(); api.asks.push(() => pending.promise);
+  const store = new ChatStore(api); await store.initialize();
+  store.setDraft("do work"); const sending = store.send();
+  store.setDraft("next request"); await store.send();
+  pending.resolve({...result(first, "", true), failure: "Connection failed after five retries"});
+  await sending;
+  expect(store.getState().activeConversationId).toBe(first.id);
+  expect(store.getState().messages[0].delivery).toBe("saved");
+  expect(store.getState().messages.at(-1)?.failureReason).toContain("five retries");
+  expect(store.getState().queuePaused).toBe(true);
+  expect(store.getState().status).toBe("error");
+  expect(api.askCalls).toHaveLength(1);
+  store.setDraft("continue");
+  await store.send();
+  expect(api.askCalls[1].conversationId).toBe(first.id);
+});

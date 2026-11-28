@@ -621,7 +621,8 @@ export class ChatStore {
           index === chat.turn?.assistantIndex && message.role === "assistant";
         return {
           ...message,
-          interrupted: completedAssistant ? completed.interrupted : message.interrupted,
+          interrupted: completedAssistant ? !!completed.failure || completed.interrupted : message.interrupted,
+          failureReason: completedAssistant ? completed.failure ?? undefined : message.failureReason,
           content: completedAssistant ? completed.answer : message.content,
           progressMessage: completedAssistant ? undefined : message.progressMessage,
           progressPreview: completedAssistant ? undefined : message.progressPreview,
@@ -658,9 +659,9 @@ export class ChatStore {
         activeWorkspace: completed.metadata.workspace ?? workspace,
         activePermissionMode: completed.metadata.permissionMode ?? permissionMode,
         messages: orderedMessages,
-        status: "idle", generating: false, directAgent: null,
-        stopping: false, queuePaused: completed.interrupted || chat.turn?.stopped || chat.state.queuePaused,
-        errorMessage: [completed.persistenceWarning, completed.processWarning].filter(Boolean).join("\n") || null,
+        status: completed.failure ? "error" : "idle", generating: false, directAgent: null,
+        stopping: false, queuePaused: !!completed.failure || completed.interrupted || chat.turn?.stopped || chat.state.queuePaused,
+        errorMessage: [completed.failure, completed.persistenceWarning, completed.processWarning].filter(Boolean).join("\n") || null,
         pendingApproval: null,
         toolActivity: [],
       });

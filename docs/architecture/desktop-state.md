@@ -23,9 +23,8 @@ between chats or reuse it for changed activity records.
 
 If a request fails after tools have run, retain captured Activity on its failed
 assistant message in the owning in-memory session. Keep unfinished outcomes
-unconfirmed; do not infer success or failure from provider failure. This local
-view is removed with the failed messages on retry and is not persisted as ordinary
-history. The separate [session journal](sessions.md) retains the failed attempt.
+unconfirmed; do not infer success or failure from provider failure. Activated failed attempts remain in the [session](sessions.md) and its computed
+history/Activity view. Unaccepted sends remain transient and can be retried manually.
 
 Wakeup-selected output is literal text unless the backend marks a complete,
 untruncated JSON result from a process tool. Format those process results with
@@ -34,59 +33,33 @@ Partial selections, ordinary log text, and JSON file contents stay literal.
 
 ## Built-in tasks
 
-`src/tasks/mod.rs` is the authoritative built-in task registry, initially
-`conversation.compact` (`/compact`, empty-object arguments). Keep descriptors,
-argument validation and typed handlers together; reject duplicate IDs/commands.
-Tauri `list_tasks` needs no model configuration, and `run_task` validates requests
-before provider setup, obtains native ownership once, derives the saved workspace,
-and delegates to the service's existing execution lease. CLI compact shares the
-registry; automatic compaction retains its direct runtime path without nested leases.
-All frontend task access stays in `atlas-api.ts`. The composer discovers tasks
-from the backend catalog and filters command/title/description. Clicking a task
-or pressing Enter on the highlighted row runs the selected descriptor directly;
-never infer task execution or arguments from the text submitted through Send.
-Sending literal `/compact`, bare `/`, unknown slash text, paths, or prose uses
-ordinary chat; Send must not infer a built-in task from that text. Saved agent
-`/name task` commands use the separate native dispatch described in
-[Delegated agents](delegated-agents.md#direct-desktop-commands). Escape/outside click/Tab close the menu and preserve
-input; Tab does not run a task. Explain each task and show its progress/result in
-the owning chat. Keep unavailable tasks visible with reasons. Catalog
-failure/retry cannot block ordinary messages or overwrite drafts. Keep task/menu
-ownership per session. Do not add frontend fallback task names or automatic model
-routing in this release. Future handlers need registry validation/dispatch tests,
-argument support and typed outcome adapters as needed.
+`src/tasks/mod.rs` owns built-in task discovery and validation. Compaction is
+currently disabled: the production catalog is empty, and legacy compact endpoints
+return an explicit disabled error. Saved agent `/name task` commands retain their
+separate native dispatch and reserved-name validation. Frontend calls continue
+through `atlas-api.ts`; do not infer task execution from text submitted to Send.
 
 ## Workspace and session ownership
 
-The desktop UI calls Rust only through `desktop/src/atlas-api.ts`. Keep **New
-chat** as an unsaved frontend draft; only a successful or explicitly stopped first `ask` may create
-committed conversation history or persist its authoritative starting folder.
-The first submitted ask creates a separate dated session journal, including for
-failed requests; opening an empty draft creates none. New chats use
-an explicitly chosen draft folder, then a custom Settings default, then the
-automatic `Atlas` folder in the user's home directory. Saved continuations derive
-workspace authority from conversation metadata and must ignore a conflicting
-frontend path. Legacy unassigned conversations use the current default and gain
-that assignment only with their next successful saved turn. The CLI continues to
-use its process's current directory.
+The desktop UI calls Rust only through `desktop/src/atlas-api.ts`. New chat is an
+unsaved frontend draft. A turn remains staged until a valid response or direct
+agent dispatch; initial failure stores no message. Once work begins, its session
+is the sole authoritative record, including failed/interrupted work. An ask
+result may include `failure` together with saved metadata: bind its native scope
+and retain this ID, show the failure, pause queued input, and allow a manual next
+message to continue with the recorded evidence. Never mark this as task success
+or automatically resend it. A saved interrupted reply remains in subsequent UI
+history rather than being filtered as an unsent message.
 
-Desktop chat sessions have stable frontend identities separate from saved
-conversation IDs. Keep request callbacks, live messages, drafts, tool activity,
-errors, and approvals owned by their session, even when another chat or Settings
-is visible. Independent chats may run concurrently, but only one request may
-run per saved conversation in the desktop backend. Navigation must not cancel
-all pending approvals. First requests remain in-memory sidebar sessions until
-successful or explicitly stopped persistence supplies an ID; other failures stay retryable without writing committed
-conversation history. Their native draft identity selects the same durable journal
-on retry. In-memory UI state and unfinished requests do not survive an app
-reload or restart. Journal files remain inspectable and never automatically restart
-work. A post-commit journal error returns saved metadata plus `persistenceWarning`;
-keep that conversation selected, display the warning, and do not mark its answer
-failed or automatically resend it. Running requests retain their starting settings and folder.
-Keep Settings inputs and user scroll position stable during background updates,
-and coalesce visible streaming renders to animation frames. Blocking native
-storage/settings operations run on background workers rather than the Tauri
-event thread. Do not broaden frontend permissions to achieve concurrency.
+New chats choose their draft folder, then Settings default, then the home Atlas
+folder. Saved continuations use session-owned workspace and permission metadata,
+ignoring conflicting frontend paths. CLI starts in its current directory.
+Independent chats may run concurrently; one request owns each saved chat. Keep
+stable frontend session identities, drafts, focus, scroll, approvals and callback
+rejection during navigation. Metadata failures after publication retain the saved
+identity and surface a persistence warning. Blocking work runs on workers; do not
+broaden frontend OS permissions. See [session storage](sessions.md) and
+[live input](live-chat-input.md) for staging, cancellation and queue contracts.
 
 ## Native text input
 

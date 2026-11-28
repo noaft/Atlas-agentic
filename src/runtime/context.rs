@@ -168,10 +168,11 @@ fn preflight_snapshot(
         let status = ContextStatus {
             available: limits.is_some(),
             message: if limits.is_some() {
-                "Context checked before inference; automatic compaction unavailable in bounded history mode"
+                "Context checked before inference; compaction is disabled"
             } else {
                 "Model capacity unknown; configure model limits to check context fit"
-            }.into(),
+            }
+            .into(),
             estimated: estimate.is_some_and(|e| e.estimated),
             input_tokens: estimate.map(|e| e.tokens),
             max_tokens: limits.map(|l| l.context_window),
@@ -179,18 +180,6 @@ fn preflight_snapshot(
         events(&ToolEvent::ContextStatus { status });
     }
     Ok(prepared)
-}
-
-pub(crate) struct SnapshotContext(pub PreparedContext);
-impl RuntimeContext for SnapshotContext {
-    fn prepare(
-        &mut self,
-        _: &dyn Agent,
-        _: ContextPreparationRequest<'_>,
-        _: &mut dyn FnMut(&ToolEvent),
-    ) -> Result<PreparedContext, String> {
-        Ok(self.0.clone())
-    }
 }
 
 pub struct ConversationContext<'a> {

@@ -1370,8 +1370,9 @@ mod integration_tests {
             let result = crate::conversations::ConversationService::new(&runtime, &store, 40)
                 .with_session_key("child-block-test")
                 .ask("/reviewer inspect", None, &mut |_| {});
-            assert_eq!(result.is_err(), fails);
-            assert_eq!(store.list().unwrap().is_empty(), fails);
+            let result = result.unwrap();
+            assert_eq!(result.failure.is_some(), fails);
+            assert_eq!(store.list().unwrap().len(), 1);
             let journals = crate::sessions::SessionStore::new(
                 store.data_root(),
                 crate::observability::ObservabilityConfig::default().session,

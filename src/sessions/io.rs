@@ -14,7 +14,16 @@ pub(super) fn options() -> OpenOptions {
     options
 }
 pub(super) fn directory(root: &Path, relative: &Path) -> Result<std::path::PathBuf, String> {
-    fs::create_dir_all(root).map_err(|_| "Could not create session data root")?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(root)
+        .map_err(|_| "Could not create session data root")?;
     let root_meta =
         fs::symlink_metadata(root).map_err(|_| "Could not inspect session data root")?;
     if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
@@ -72,7 +81,12 @@ pub(super) fn read<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T, 
     }
     serde_json::from_slice(&bytes).map_err(|_| "Invalid session JSON or unsupported schema".into())
 }
-pub(super) fn write<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<(), String> {
+pub(super) fn write<T: Serialize>(
+    path: &Path,
+    value: &T,
+    sync: bool,
+    publish: &super::store::Publish,
+) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
             return Err("Unsafe session JSON file".into());
@@ -96,7 +110,7 @@ pub(super) fn write<T: Serialize>(path: &Path, value: &T, sync: bool) -> Result<
             file.sync_all().map_err(|_| "Could not sync session JSON")?;
         }
         drop(file);
-        fs::rename(&temporary, path).map_err(|_| "Could not publish session JSON")?;
+        publish(&temporary, path).map_err(|e| format!("Could not publish session JSON: {e}"))?;
         #[cfg(unix)]
         if sync {
             File::open(path.parent().ok_or("Missing session directory")?)

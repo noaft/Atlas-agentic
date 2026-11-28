@@ -4,6 +4,8 @@ mod compatible;
 pub mod discovery;
 mod gemini;
 mod native;
+mod retry;
+pub use retry::RetryPolicy;
 mod openai;
 pub(crate) mod prompt;
 pub mod sse;
@@ -60,6 +62,11 @@ pub struct SummaryResponse {
     pub finish_reason: String,
 }
 pub trait ModelProvider {
+    /// Adapter-classified transient transport, rate-limit or server failure.
+    fn is_retryable_error(&self, _error: &str) -> bool {
+        false
+    }
+
     /// Opt in only for incomplete generation outcomes that a new model reply can repair.
     /// Authentication, transport, refusal and unknown errors must remain non-repairable.
     fn is_response_repairable(&self, _error: &str) -> bool {

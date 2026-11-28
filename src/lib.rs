@@ -142,7 +142,6 @@ pub fn render_help() -> String {
         "Usage:",
         "  atlas ask [--stream] [--conversation <id>] <prompt>",
         "  atlas conversation list",
-        "  atlas conversation compact <id>",
         "  atlas conversation show <id>",
         "  atlas conversation rename <id> <title>",
         "  atlas conversation delete <id>",
@@ -151,7 +150,7 @@ pub fn render_help() -> String {
         "Responses stream by default. --stream remains available as an alias.",
         "Options go before the prompt. Quote prompts and titles containing spaces.",
         "Each ask starts a new conversation unless --conversation selects an existing ID.",
-        "List/show/rename/delete use local data without a model key; compact requires model configuration.",
+        "List/show/rename/delete use local data without a model key.",
     ]
     .join("\n")
 }

@@ -126,26 +126,26 @@ requested. They are distinct from explicit user Stop.
 
 ## History and context
 
-On success, storage atomically writes the original User message, applied
-supplemental User messages in receipt order, and the final Assistant message.
-As soon as native acceptance arrives, the frontend clears the superseded answer
-and places the active reply below the accepted user instruction, so new decisions
-appear there during the same turn. Duplicate acceptance events do not clear new
-text. The frontend reconciles to the same persisted order when a turn finishes. Activity points
-to the final assistant index; tool events and wakeup logs stay out of ordinary
-message history.
+A new user turn is staged in RAM until the first valid model reply or explicit
+direct-agent tool request. Failed initial sends are not persisted. Once accepted,
+the owning session records all applied inputs, tool results, failures and sealed
+assistant output; there are no separate history/Activity writes. The session
+projection preserves the order original User, applied supplemental Users and
+Assistant, with Activity attached to the owning answer.
 
-Explicit user Stop is the exception to success-only persistence: it stores the
-same applied-input sequence and the authoritative partial Assistant answer with
-an `interrupted` Activity marker. It skips title inference. Unapplied inputs are
-not silently stored as instructions the agent read. Provider failures and generic
-teardown still save no ordinary turn.
+Explicit Stop preserves the authoritative partial answer for an activated turn,
+including an empty response. An unaccepted send is discarded instead. Generic
+channel loss/teardown never becomes explicit Stop; already durable action evidence
+remains available with an incomplete outcome. A saved provider failure returns
+`failure` plus session metadata; the desktop keeps that identity, marks the reply
+incomplete and pauses the queue. A later manual message uses this session,
+including preceding tool failures and interrupted work.
 
-Future context and compaction explicitly label interrupted assistant text as
-partial, including empty answers and legacy history paths. History selection
-keeps the original request with its supplements, and compaction groups complete
-exchanges through the assistant boundary. These context annotations operate on
-clones; they do not rewrite stored messages or invalidate source fingerprints.
+Retries apply only to transient model/preflight requests, up to five additional
+attempts; backoff is interruptible by Stop and steering. Superseded partial output
+is reset before retry and never enters model context. Completed tools are not
+replayed. See [conversation context](conversations.md) and
+[provider retries](model-providers.md#inference-retries).
 
 ## Verification
 

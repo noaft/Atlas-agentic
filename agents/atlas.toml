@@ -60,7 +60,7 @@ Stay within the supplied output-token budget. Prioritize information whose loss 
 """
 
 [memory]
-enabled = true
+enabled = false
 auto_trigger_percent = 90
 keep_recent_messages = 10
 summary_max_tokens = 2048

@@ -181,6 +181,10 @@ impl NativeProvider {
     }
 }
 impl ModelProvider for NativeProvider {
+    fn is_retryable_error(&self, error: &str) -> bool {
+        super::retry::is_transient(error)
+    }
+
     fn model_name(&self) -> Option<&str> {
         Some(&self.config.model)
     }

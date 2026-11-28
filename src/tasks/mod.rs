@@ -2,7 +2,7 @@
 use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::conversations::{
     CompactionProgress, CompactionResult, ConversationId, ConversationService,
@@ -75,20 +75,16 @@ impl TaskRegistry {
     }
 
     pub fn builtins() -> Self {
-        Self::new(vec![TaskDefinition {
-            descriptor: TaskDescriptor {
-                id: COMPACT_TASK_ID.into(),
-                command: "compact".into(),
-                title: "Compact conversation".into(),
-                description: "Summarize older context while keeping the latest messages.".into(),
-                argument_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
-                requires_conversation: true,
-                requires_model: true,
-                cancellable: true,
-            },
-            handler: TaskHandler::Compact,
-        }])
-        .expect("built-in task definitions must be unique")
+        Self::new(vec![]).expect("empty built-in task registry is valid")
+    }
+
+    /// Retired built-ins stay reserved so existing /name dispatch is unambiguous.
+    pub fn reserves_command(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("compact")
+            || self
+                .definitions
+                .iter()
+                .any(|d| d.descriptor.command.eq_ignore_ascii_case(name))
     }
 
     pub fn descriptors(&self) -> Vec<TaskDescriptor> {

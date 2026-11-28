@@ -38,6 +38,10 @@ impl Drop for Guard {
     }
 }
 impl Trace {
+    pub(crate) fn journal(&self) -> &SessionJournal {
+        &self.journal
+    }
+
     pub fn root(journal: SessionJournal, turn: &str) -> Self {
         Self {
             journal,

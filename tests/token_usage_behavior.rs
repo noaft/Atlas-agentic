@@ -213,19 +213,19 @@ conversation_title_prompt = "Title only"
     let loaded = store.load(&first.metadata.id).unwrap();
     let json = serde_json::to_value(&loaded.activities).unwrap();
     assert!(json[1]["usage"].is_null());
-    let before_failure = serde_json::json!([loaded.metadata, loaded.messages, loaded.activities]);
-    assert!(service
+    let failed = service
         .ask("fails after a tool", Some(&first.metadata.id), &mut |_| {})
-        .is_err());
+        .unwrap();
+    assert!(failed.failure.is_some());
     let after_failure = store.load(&first.metadata.id).unwrap();
+    assert_eq!(after_failure.activities.len(), 3);
+    assert!(after_failure.activities[2].interrupted);
     assert_eq!(
-        serde_json::json!([
-            after_failure.metadata,
-            after_failure.messages,
-            after_failure.activities
-        ]),
-        before_failure
+        after_failure.activities[0].usage,
+        loaded.activities[0].usage
     );
+    assert!(after_failure.activities[2].usage.is_none());
+    // Failed calls have unknown usage; do not attribute the prior successful call to them.
 }
 
 #[test]
@@ -316,7 +316,11 @@ fn deepseek_stream_errors_distinguish_empty_truncated_interrupted_and_filtered()
         assert!(!error.contains("private"));
         assert_eq!(
             provider.is_response_repairable(&error),
-            finish != Some("content_filter")
+            !error.contains("completion marker")
+                && !matches!(
+                    finish,
+                    Some("content_filter" | "length" | "aborted" | "insufficient_system_resource")
+                )
         );
         assert!(!provider.is_response_repairable("DeepSeek returned HTTP 401"));
         assert!(!provider.is_response_repairable("Provider stream could not be read"));

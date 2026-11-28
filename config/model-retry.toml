@@ -1,0 +1,5 @@
+# Additional inference attempts after an initial transient provider failure.
+max_retries = 5
+initial_delay_ms = 250
+max_delay_ms = 8000
+jitter_percent = 25

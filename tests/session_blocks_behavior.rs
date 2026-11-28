@@ -1,6 +1,6 @@
 use atlas_agentic::{
     agents::{AgentRegistry, LocalAgent, LocalAgentDefinition},
-    conversations::{ConversationId, ConversationService, ConversationStore},
+    conversations::{ConversationService, ConversationStore},
     models::{ModelProvider, ModelRequest},
     observability::ObservabilityConfig,
     sessions::SessionStore,
@@ -14,26 +14,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn session_path(root: &Path) -> PathBuf {
-    let index: Value =
-        serde_json::from_slice(&fs::read(root.join("sessions/index.json")).unwrap()).unwrap();
-    let id = ConversationId::parse(
-        index["sessions"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .next()
-            .unwrap(),
-    )
-    .unwrap();
-    SessionStore::new(root, ObservabilityConfig::default().session)
+fn session_bytes(root: &Path) -> Option<Vec<u8>> {
+    let id = ConversationStore::at(root.to_owned())
+        .list()
+        .unwrap()
+        .into_iter()
+        .next()?
+        .id;
+    let path = SessionStore::new(root, ObservabilityConfig::default().session)
         .unwrap()
         .find(&id)
         .unwrap()
-        .unwrap()
+        .unwrap();
+    Some(fs::read(path).unwrap())
 }
 fn events(root: &Path) -> Vec<Value> {
-    let document: Value = serde_json::from_slice(&fs::read(session_path(root)).unwrap()).unwrap();
+    let document: Value = serde_json::from_slice(&session_bytes(root).unwrap()).unwrap();
     document["events"].as_array().unwrap().clone()
 }
 struct Script {
@@ -52,12 +48,12 @@ impl ModelProvider for Script {
         let before = self
             .unchanged_during_stream
             .as_ref()
-            .map(|root| fs::read(session_path(root)).unwrap());
+            .map(|root| session_bytes(root));
         for character in reply.chars() {
             delta(&character.to_string());
             if let Some(root) = &self.unchanged_during_stream {
                 assert!(
-                    fs::read(session_path(root)).unwrap() == *before.as_ref().unwrap(),
+                    session_bytes(root) == *before.as_ref().unwrap(),
                     "stream chunks and previews must not rewrite the session"
                 );
             }
@@ -108,6 +104,12 @@ fn final_reply(content: &str) -> (String, bool) {
     )
 }
 
+fn tool_reply() -> (String, bool) {
+    (
+        r#"{"type":"tool_call","tool":"evidence","args":{}}"#.into(),
+        false,
+    )
+}
 #[test]
 fn streamed_answer_and_progress_are_published_only_as_completed_blocks() {
     let data = tempfile::tempdir().unwrap();
@@ -177,25 +179,32 @@ fn streamed_answer_and_progress_are_published_only_as_completed_blocks() {
 }
 
 #[test]
-fn transport_failure_seals_partial_output_without_committing_chat_history() {
+fn transport_failure_after_a_tool_seals_visible_partial_output() {
     let data = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(data.path().into());
     let runtime = runtime(
         data.path(),
-        vec![(r#"{"type":"final","content":"partial"#.into(), true)],
+        vec![
+            tool_reply(),
+            (r#"{"type":"final","content":"partial"#.into(), true),
+        ],
         false,
     );
-    assert!(ConversationService::new(&runtime, &store, 40)
+    let result = ConversationService::new(&runtime, &store, 40)
         .ask("task", None, &mut |_| {})
-        .is_err());
-    assert!(store.list().unwrap().is_empty());
+        .unwrap();
+    assert!(result.failure.is_some());
+    assert_eq!(
+        store.load(&result.metadata.id).unwrap().messages[1].content,
+        "partial"
+    );
     let events = events(data.path());
     let answers: Vec<_> = events.iter().filter(|e| e["kind"] == "assistant").collect();
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0]["data"]["content"], "partial");
     assert_eq!(answers[0]["data"]["status"], "failed");
     assert_eq!(
-        events.iter().find(|e| e["kind"] == "thinking").unwrap()["data"]["status"],
+        events.iter().rfind(|e| e["kind"] == "thinking").unwrap()["data"]["status"],
         "failed"
     );
 }
@@ -246,8 +255,8 @@ fn explicit_stop_seals_only_the_authoritative_displayed_prefix() {
     let lease = turns.begin("chat").unwrap();
     let control = lease.control();
     let cancel = control.cancelled();
-    let runtime =
-        runtime(data.path(), vec![final_reply("hello")], false).with_turn_control(control.clone());
+    let runtime = runtime(data.path(), vec![tool_reply(), final_reply("hello")], false)
+        .with_turn_control(control.clone());
     let mut received = 0;
     let result = ConversationService::new(&runtime, &store, 40)
         .with_cancellation(&cancel)
@@ -281,14 +290,14 @@ fn explicit_stop_seals_only_the_authoritative_displayed_prefix() {
 }
 
 #[test]
-fn failed_display_sink_seals_only_accepted_text_and_does_not_commit_history() {
+fn failed_display_sink_after_activation_seals_only_accepted_text() {
     use atlas_agentic::{
         conversations::AskCallbacks,
         permissions::{MissingAuthorizer, PermissionMode},
     };
     let data = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(data.path().into());
-    let runtime = runtime(data.path(), vec![final_reply("hello")], false);
+    let runtime = runtime(data.path(), vec![tool_reply(), final_reply("hello")], false);
     let mut received = 0;
     let result = ConversationService::new(&runtime, &store, 40)
         .ask_with_workspace_permission_authorizer_and_fallible_sink(
@@ -309,8 +318,8 @@ fn failed_display_sink_seals_only_accepted_text_and_does_not_commit_history() {
                 },
             },
         );
-    assert!(result.is_err());
-    assert!(store.list().unwrap().is_empty());
+    assert!(result.unwrap().failure.is_some());
+    assert_eq!(store.list().unwrap().len(), 1);
     let events = events(data.path());
     let answers: Vec<_> = events.iter().filter(|e| e["kind"] == "assistant").collect();
     assert_eq!(answers.len(), 1);

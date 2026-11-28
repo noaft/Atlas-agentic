@@ -100,3 +100,28 @@ and save it with successful activity turns. Restore only the newest saved turn's
 reading, and show an em dash when usage is absent or belongs to another selected
 model. Maximum context includes input and output. Missing or zero limits remain unknown; do not infer limits from
 model names or use hard-coded capacities.
+
+## Inference retries
+
+Provider adapters classify transient transport failures and HTTP 429/5xx behind
+`ModelProvider::is_retryable_error`; the runtime never guesses from provider
+names or matches arbitrary error messages. Unknown errors, authentication,
+validation, refusal, cancellation and capacity failures fail immediately.
+DeepSeek output-limit/provider-abort outcomes are permanent; resource shortage
+and early stream termination use the transient retry path. Transport frame-read
+failures include reqwest decode errors, distinct from malformed SSE/JSON.
+Transport-level automatic retries remain disabled.
+
+`config/model-retry.toml` configures five additional attempts per logical model
+call (six including the original), with exponential delays starting at 250 ms,
+25 percent positive jitter, capped at 8000 ms. Backoff checks cancellation,
+steering and journal health at least every 25 ms. Tests inject zero-delay policy.
+A valid accepted reply renews the budget for the next logical call. Preflight
+network errors use the same retry budget; they never dispatch a tool.
+
+Each failed call records safe model-error metadata in its staged/active session.
+Before another attempt reset any partial displayed answer, retaining it as
+superseded evidence only for an already active session. Retries preserve the
+pending context and completed tool results and never invoke tools again. After
+exhaustion preserve activated incomplete work, return failure with its saved
+identity, and wait for user input. No retries after Stop/final/restart.

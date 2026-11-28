@@ -67,7 +67,10 @@ commands, and troubleshooting.
 - **Agents:** reusable Personal/Project definitions, fork or task-only runs, parallel
   delegation, scoped approvals, and inline run/results inspection. Use `/name task`
   to address a saved agent directly for one turn; the next ordinary message uses Atlas.
-- **Context:** token-usage display and automatic/manual conversation compaction.
+- **Context:** token-usage display and context computed from the complete session,
+  including interrupted work and tool failures. Compaction is currently disabled.
+- **Recovery:** transient model failures retry up to five times; unfinished work
+  is retained after a valid response, and continuation waits for your next message.
 
 ## CLI
 
@@ -85,7 +88,6 @@ printed after a reply to continue it:
 ```bash
 cargo run -- ask --conversation <id> "continue"
 cargo run -- conversation list
-cargo run -- conversation compact <id>
 cargo run -- help
 ```
 
@@ -106,6 +108,8 @@ normal OS permissions. Desktop observation/control requires approval in Ask and
 Workspace modes. Screenshots stay in memory for the turn and may be sent to your
 model provider.
 
+Each chat is stored in one dated session JSON; history and Activity are computed
+from it. Initial sends that never obtain a valid reply are not saved.
 History stays local. Saved model API keys are plaintext in a private user-local
 settings file; MCP OAuth credentials use the OS credential store.
 

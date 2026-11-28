@@ -717,8 +717,15 @@ mod tests {
     #[test]
     fn independent_writers_do_not_interleave_records() {
         let root = tempfile::tempdir().unwrap();
+        let mut policy = crate::observability::ObservabilityConfig::default().diagnostics;
+        policy.lock_timeout_ms = 2000;
         let logs: Vec<_> = (0..4)
-            .map(|_| Arc::new(BackendLog::new(root.path().to_owned(), "test", false).unwrap()))
+            .map(|_| {
+                Arc::new(
+                    BackendLog::with_policy(root.path().to_owned(), "test", false, policy.clone())
+                        .unwrap(),
+                )
+            })
             .collect();
         let threads: Vec<_> = logs
             .into_iter()

@@ -24,6 +24,15 @@ use atlas_agentic::{
     Runtime,
 };
 
+fn session_text(root: &std::path::Path, id: &ConversationId) -> String {
+    let sessions = atlas_agentic::sessions::SessionStore::new(
+        root,
+        atlas_agentic::observability::ObservabilityConfig::default().session,
+    )
+    .unwrap();
+    fs::read_to_string(sessions.find(id).unwrap().unwrap()).unwrap()
+}
+
 struct CountingRiskyTool {
     executions: Rc<Cell<usize>>,
 }
@@ -121,11 +130,7 @@ conversation_title_prompt = "Return a conversation title."
     assert_eq!(saved.messages[0].content, "inspect my screen");
     assert_eq!(saved.messages[1].content, "I inspected the screen.");
     assert_eq!(images.borrow()[1][0].bytes, b"PERSISTENCE_IMAGE_MARKER");
-    let jsonl = fs::read_to_string(
-        data.join("conversations")
-            .join(format!("{}.jsonl", result.metadata.id)),
-    )
-    .unwrap();
+    let jsonl = session_text(&data, &result.metadata.id);
     assert!(!jsonl.contains("PERSISTENCE_IMAGE_MARKER"));
     assert!(!jsonl.contains("data:image"));
 }
@@ -660,7 +665,16 @@ fn title_failure_or_empty_title_keeps_successful_answer_and_records_attempt() {
 #[test]
 fn title_storage_failure_is_explicit_and_preserves_successful_turn() {
     let temp = tempfile::tempdir().unwrap();
-    let store = failing_publication_store(temp.path().join("data"), 2);
+    let store = ConversationStore::at_with_index_publisher(
+        temp.path().join("data"),
+        |source, destination| {
+            let candidate = fs::read_to_string(source)?;
+            if candidate.contains("title_generation_started") {
+                return Err(io::Error::other("injected publication failure"));
+            }
+            fs::rename(source, destination)
+        },
+    );
     let (runtime, requests) = runtime(
         &store,
         vec![Response::success(vec!["first answer"])],
@@ -686,11 +700,11 @@ fn title_storage_failure_is_explicit_and_preserves_successful_turn() {
         store.load(&saved[0].id).unwrap().messages[1].content,
         "first answer"
     );
-    assert_eq!(requests.borrow().len(), 2);
+    assert_eq!(requests.borrow().len(), 1);
 }
 
 #[test]
-fn continuation_selects_recent_roles_and_appends_only_final_tool_answer() {
+fn continuation_uses_full_session_history_and_only_sealed_assistant_answers() {
     let temp = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(temp.path().join("data"));
     let metadata = store.create_turn("old input", "old answer").unwrap();
@@ -711,7 +725,11 @@ fn continuation_selects_recent_roles_and_appends_only_final_tool_answer() {
 
     let result = ConversationService::new(&runtime, &store, 3)
         .ask("next input", Some(&metadata.id), &mut |delta| {
-            assert_eq!(store.load(&metadata.id).unwrap(), before);
+            let published = store.load(&metadata.id).unwrap();
+            assert_eq!(
+                &published.messages[..before.messages.len()],
+                before.messages.as_slice()
+            );
             streamed.push_str(delta);
         })
         .unwrap();
@@ -735,7 +753,7 @@ fn continuation_selects_recent_roles_and_appends_only_final_tool_answer() {
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {
         assert!(!request.title);
-        assert_eq!(request.history, before.messages[2..]);
+        assert_eq!(request.history, before.messages);
     }
     assert_eq!(requests[0].input, "next input");
     let continuation: serde_json::Value = serde_json::from_str(&requests[1].input).unwrap();
@@ -961,7 +979,7 @@ fn failed_service_turn_commits_neither_messages_nor_activity() {
 }
 
 #[test]
-fn continuation_selects_activity_for_the_same_recent_message_window() {
+fn continuation_selects_activity_from_the_entire_session() {
     let temp = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(temp.path().join("data"));
     let mut old = ActivityCollector::new();
@@ -998,13 +1016,14 @@ fn continuation_selects_activity_for_the_same_recent_message_window() {
         .unwrap();
 
     let requests = requests.borrow();
-    let context = requests[0].activity_context.as_deref().unwrap();
+    assert!(requests[0].activity_context.is_none());
+    let context = format!("{:?}", requests[0].history);
     assert!(context.contains("RECENT_ACTIVITY"));
-    assert!(!context.contains("OLD_ACTIVITY"));
+    assert!(context.contains("OLD_ACTIVITY"));
 }
 
 #[test]
-fn later_turn_receives_summaries_not_raw_details() {
+fn later_turn_receives_recorded_bounded_tool_evidence() {
     let temp = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(temp.path().join("data"));
     let mut activity = ActivityCollector::new();
@@ -1033,9 +1052,9 @@ fn later_turn_receives_summaries_not_raw_details() {
         .ask("next", Some(&metadata.id), &mut |_| {})
         .unwrap();
 
-    let context = requests.borrow()[0].activity_context.clone().unwrap();
+    let context = format!("{:?}", requests.borrow()[0].history);
     assert!(context.contains("Searched files successfully"));
-    assert!(!context.contains("RAW_PRIVATE_DETAIL"));
+    assert!(context.contains("RAW_PRIVATE_DETAIL"));
 }
 
 #[test]
@@ -1081,7 +1100,7 @@ fn failed_and_denied_tools_are_remembered_after_success() {
 }
 
 #[test]
-fn failed_overall_turn_discards_collected_activity() {
+fn failed_overall_turn_retains_collected_activity() {
     let temp = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(temp.path().join("data"));
     let metadata = store.create_turn("old", "answer").unwrap();
@@ -1095,13 +1114,20 @@ fn failed_overall_turn_discards_collected_activity() {
     );
     let runtime = runtime.with_tools(ToolRegistry::new(vec![Box::new(PwdTool::new(temp.path()))]));
 
-    assert!(ConversationService::new(&runtime, &store, 40)
+    let failed = ConversationService::new(&runtime, &store, 40)
         .ask("continue", Some(&metadata.id), &mut |_| {})
-        .is_err());
-
+        .unwrap();
+    assert!(failed.failure.is_some());
     let saved = store.load(&metadata.id).unwrap();
-    assert_eq!(saved.messages.len(), 2);
-    assert!(saved.activities.is_empty());
+    assert_eq!(saved.messages.len(), 4);
+    assert!(saved.activities.last().unwrap().interrupted);
+    assert!(saved
+        .activities
+        .last()
+        .unwrap()
+        .records
+        .iter()
+        .any(|r| r.tool.as_deref() == Some("pwd")));
 }
 
 #[test]
@@ -1144,12 +1170,7 @@ fn progress_is_saved_as_activity_and_returned_to_later_model_context() {
     assert_eq!(progress.len(), 2);
     assert!(progress[0].summary.contains("I will inspect the files."));
     assert!(progress[1].summary.contains("I will run the tests next."));
-    let json = fs::read_to_string(
-        temp.path()
-            .join("data/activities")
-            .join(format!("{}.jsonl", result.metadata.id)),
-    )
-    .unwrap();
+    let json = session_text(&temp.path().join("data"), &result.metadata.id);
     assert!(!json.contains("Unvalidated preview"));
     assert!(json.contains("I will inspect the files."));
     service
@@ -1157,15 +1178,15 @@ fn progress_is_saved_as_activity_and_returned_to_later_model_context() {
         .unwrap();
     let requests = requests.borrow();
     let later = requests.iter().rfind(|request| !request.title).unwrap();
-    assert_eq!(later.history.len(), 2);
-    let activity = later.activity_context.as_deref().unwrap();
+    assert!(later.history.len() > 2);
+    let activity = format!("{:?}", later.history);
     assert!(activity.contains("I will inspect the files."));
     assert!(activity.contains("I will run the tests next."));
     assert!(activity.contains("not a completed action"));
 }
 
 #[test]
-fn failed_turn_does_not_persist_progress_as_chat_or_activity() {
+fn activated_failed_turn_keeps_progress_in_the_session() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let store = ConversationStore::at(root.clone());
@@ -1180,11 +1201,12 @@ fn failed_turn_does_not_persist_progress_as_chat_or_activity() {
         Ok("unused"),
     );
     let runtime = runtime.with_tools(ToolRegistry::new(vec![Box::new(PwdTool::new("."))]));
-    let error = ConversationService::new(&runtime, &store, 40)
+    let failed = ConversationService::new(&runtime, &store, 40)
         .ask("do work", None, &mut |_| {})
-        .unwrap_err();
-    assert_eq!(error, "model unavailable");
-    assert!(store.list().unwrap().is_empty());
+        .unwrap();
+    assert_eq!(failed.failure.as_deref(), Some("model unavailable"));
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert!(store.load(&failed.metadata.id).unwrap().activities[0].interrupted);
     assert!(!root.join("activities").exists());
 }
 
@@ -1195,7 +1217,13 @@ fn explicit_stop_preserves_partial_text_and_skips_title_inference() {
     let store = ConversationStore::at(data.path().into());
     let (runtime, requests) = runtime(
         &store,
-        vec![Response::success(vec!["partial answer", " late answer"])],
+        vec![
+            Response::success(vec![r#"{"type":"tool_call","tool":"pwd","args":{}}"#]),
+            Response::success(vec![
+                r#"{"type":"final","content":"partial answer"#,
+                r#" late answer"}"#,
+            ]),
+        ],
         Ok("must not title"),
     );
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -1204,7 +1232,9 @@ fn explicit_stop_preserves_partial_text_and_skips_title_inference() {
         .begin_with_cancellation("stop-test", cancelled.clone())
         .unwrap();
     let control = lease.control();
-    let runtime = runtime.with_turn_control(control.clone());
+    let runtime = runtime
+        .with_tools(ToolRegistry::new(vec![Box::new(PwdTool::new(data.path()))]))
+        .with_turn_control(control.clone());
     let result = ConversationService::new(&runtime, &store, 40)
         .with_cancellation(&cancelled)
         .ask("question", None, &mut |_| {
@@ -1220,7 +1250,7 @@ fn explicit_stop_preserves_partial_text_and_skips_title_inference() {
         atlas_agentic::conversations::render_activity_context(&saved.activities)
             .contains("incomplete")
     );
-    assert_eq!(requests.borrow().len(), 1);
+    assert_eq!(requests.borrow().len(), 2);
 }
 
 #[test]
@@ -1288,7 +1318,7 @@ fn owner_teardown_does_not_preserve_partial_turn() {
 }
 
 #[test]
-fn stop_before_answer_saves_empty_interrupted_assistant_without_model_call() {
+fn stop_before_acceptance_discards_the_pending_send() {
     use std::sync::{atomic::AtomicBool, Arc};
     let data = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(data.path().into());
@@ -1303,13 +1333,9 @@ fn stop_before_answer_saves_empty_interrupted_assistant_without_model_call() {
     let runtime = runtime.with_turn_control(control);
     let result = ConversationService::new(&runtime, &store, 40)
         .with_cancellation(&cancelled)
-        .ask("question", None, &mut |_| {})
-        .unwrap();
-    assert!(result.interrupted);
-    assert!(result.answer.is_empty());
-    let saved = store.load(&result.metadata.id).unwrap();
-    assert_eq!(saved.messages.len(), 2);
-    assert!(saved.activities[0].interrupted);
+        .ask("question", None, &mut |_| {});
+    assert!(result.is_err());
+    assert!(store.list().unwrap().is_empty());
     assert!(requests.borrow().is_empty());
 }
 
@@ -1321,7 +1347,13 @@ fn stop_cursor_preserves_only_the_frontend_visible_utf8_prefix() {
     let store = ConversationStore::at(data.path().into());
     let (runtime, _) = runtime(
         &store,
-        vec![Response::success(vec!["visible é", " late chunk"])],
+        vec![
+            Response::success(vec![r#"{"type":"tool_call","tool":"pwd","args":{}}"#]),
+            Response::success(vec![
+                r#"{"type":"final","content":"visible é"#,
+                r#" late chunk"}"#,
+            ]),
+        ],
         Ok("unused"),
     );
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -1330,7 +1362,9 @@ fn stop_cursor_preserves_only_the_frontend_visible_utf8_prefix() {
         .begin_with_cancellation("cursor-stop", cancelled.clone())
         .unwrap();
     let control = lease.control();
-    let runtime = runtime.with_turn_control(control.clone());
+    let runtime = runtime
+        .with_tools(ToolRegistry::new(vec![Box::new(PwdTool::new(data.path()))]))
+        .with_turn_control(control.clone());
     let mut callbacks = 0;
     let result = ConversationService::new(&runtime, &store, 40)
         .with_cancellation(&cancelled)

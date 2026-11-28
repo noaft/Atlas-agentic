@@ -42,6 +42,10 @@ impl LocalAgent {
 }
 
 impl Agent for LocalAgent {
+    fn is_retryable_error(&self, error: &str) -> bool {
+        self.model.is_retryable_error(error)
+    }
+
     fn is_response_repairable(&self, error: &str) -> bool {
         self.model.is_response_repairable(error)
     }

@@ -6,12 +6,14 @@ use crate::permissions::{
 use crate::{Runtime, RuntimeAskCallbacks};
 
 use super::{
-    render_activity_context, sanitize_title, select_recent_history, ActivityCollector,
-    ActivityRecord, ConversationId, ConversationMetadata, ConversationStore,
+    sanitize_title, ActivityCollector, ActivityRecord, ConversationId, ConversationMetadata,
+    ConversationStore,
 };
 
 #[derive(Debug)]
 pub struct ConversationAskResult {
+    /// Work began and is saved, but the request did not finish successfully.
+    pub failure: Option<String>,
     pub answer: String,
     pub additional_inputs: Vec<crate::turns::TurnInput>,
     pub interrupted: bool,
@@ -83,33 +85,8 @@ impl<'a> ConversationService<'a> {
         progress: &mut dyn FnMut(super::CompactionProgress),
         cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<super::CompactionResult, String> {
-        let _lease = self.store.acquire_execution(id)?;
-        let agent = self.runtime.default_agent()?;
-        let policy = agent
-            .memory_policy()
-            .ok_or("Conversation compaction is not enabled for this agent")?
-            .clone();
-        let mut context = crate::runtime::context::ConversationContext {
-            store: self.store,
-            conversation: Some(self.store.load(id)?),
-            policy,
-            cancelled,
-        };
-        context.compact(
-            agent,
-            crate::runtime::context::ContextPreparationRequest {
-                input: "",
-                tools: &self.runtime.tool_definitions(),
-                images: &[],
-                latest_usage: None,
-            },
-            super::CompactionTrigger::Manual,
-            &mut |event| {
-                if let ToolEvent::Compaction { progress: p } = event {
-                    progress(p.clone())
-                }
-            },
-        )
+        let _ = (id, progress, cancelled);
+        Err("Conversation compaction is disabled; context comes from the complete session".into())
     }
 
     pub fn ask(
@@ -255,7 +232,26 @@ impl<'a> ConversationService<'a> {
             .transpose()?
             .unwrap_or_else(|| config.session.now());
         let sessions = crate::sessions::SessionStore::new(self.store.data_root(), config.session)?;
-        let journal = sessions.open(id, self.session_key, first)?;
+        let journal = self
+            .store
+            .stage_session(&sessions, id, self.session_key, first)?;
+        let mut metadata = journal.conversation()?.metadata;
+        if let (Some(saved), Some(requested)) = (&metadata.workspace_path, new_workspace) {
+            if *saved != super::validate_workspace(requested)? {
+                return Err("This session belongs to a different starting folder; reopen the saved session before continuing".into());
+            }
+        }
+        if metadata.workspace_path.is_none() {
+            metadata.workspace_path = new_workspace.map(super::validate_workspace).transpose()?;
+        }
+        if metadata.permission_mode.is_none() {
+            metadata.permission_mode = Some(if id.is_some() {
+                PermissionMode::Ask
+            } else {
+                requested_permission_mode
+            });
+        }
+        journal.set_conversation_metadata(metadata)?;
         let turn = journal.start_turn(prompt)?;
         let _trace = crate::sessions::trace::enter(crate::sessions::trace::Trace::root(
             journal.clone(),
@@ -270,7 +266,54 @@ impl<'a> ConversationService<'a> {
             &journal,
             &turn,
         );
+        // Once activation precedes an action, every failure must retain native
+        // ownership. A poisoned journal is still readable at its last publication.
+        if journal.is_persistent() {
+            if let Err(error) = &result {
+                let error = error.clone();
+                let projected = journal.conversation()?;
+                let events = journal.snapshot_events()?;
+                let answer = events
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.turn_id == turn
+                            && event.kind == "assistant"
+                            && event.data["status"] != "superseded"
+                    })
+                    .and_then(|event| event.data["content"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let additional_inputs = events
+                    .iter()
+                    .filter(|event| event.turn_id == turn && event.kind == "user_input_accepted")
+                    .filter_map(|event| serde_json::from_value(event.data["input"].clone()).ok())
+                    .collect();
+                let activity = projected
+                    .activities
+                    .iter()
+                    .find(|activity| activity.turn_id == turn);
+                let mut saved = ConversationAskResult {
+                    failure: Some(error.clone()),
+                    answer,
+                    additional_inputs,
+                    interrupted: self.runtime.user_stop_requested(),
+                    metadata: projected.metadata,
+                    activities: activity.map(|a| a.records.clone()).unwrap_or_default(),
+                    activity_duration_ms: activity.and_then(|a| a.duration_ms).unwrap_or_default(),
+                    usage: None,
+                    memory: None,
+                    created: id.is_none(),
+                    persistence_warning: None,
+                };
+                if let Err(storage_error) = journal.check() {
+                    saved.warn_after_commit(&storage_error);
+                }
+                result = Ok(saved);
+            }
+        }
         let status = match &result {
+            Ok(result) if result.failure.is_some() => "failed",
             Ok(result) if result.interrupted => "stopped",
             Ok(_) => "succeeded",
             Err(_) => "failed",
@@ -282,13 +325,29 @@ impl<'a> ConversationService<'a> {
                 serde_json::json!({"sessionId":journal.id(),"turnId":turn,"error":error}),
             );
         }
-        if let Err(error) = journal.finish_turn(&turn, status) {
+        let terminal_error = match &result {
+            Ok(result) => result.failure.as_deref(),
+            Err(error) => Some(error.as_str()),
+        };
+        if let Err(error) = journal.record(
+            &turn,
+            "turn_finished",
+            serde_json::json!({"status":status,"error":terminal_error}),
+        ) {
             match &mut result {
                 Ok(committed) => committed.warn_after_commit(&error),
                 Err(_) => {
                     return Err(format!(
                         "Session journal could not finish this turn: {error}"
                     ))
+                }
+            }
+        }
+        if let Ok(completed) = &mut result {
+            if let Ok(projected) = journal.conversation() {
+                completed.metadata = projected.metadata;
+                if let Some(activity) = projected.activities.last() {
+                    completed.activities = activity.records.clone();
                 }
             }
         }
@@ -307,56 +366,24 @@ impl<'a> ConversationService<'a> {
         turn: &str,
     ) -> Result<ConversationAskResult, String> {
         let agent = self.runtime.default_agent()?;
-        let policy = agent
-            .memory_policy()
-            .cloned()
-            .filter(|_| std::env::var_os("ATLAS_HISTORY_MESSAGES").is_none());
-        if policy.is_none() && agent.memory_policy().is_some() {
-            (callbacks.on_tool_event)(&ToolEvent::ContextStatus {
-                status: crate::runtime::context::ContextStatus {
-                    available: false,
-                    message:
-                        "Legacy history mode: ATLAS_HISTORY_MESSAGES overrides full-history memory"
-                            .into(),
-                    estimated: false,
-                    input_tokens: None,
-                    max_tokens: None,
-                },
-            });
-        }
-        let mut managed = crate::runtime::context::ConversationContext {
-            store: self.store,
-            conversation: id.map(|id| self.store.load(id)).transpose()?,
-            policy: policy.clone().unwrap_or_default(),
-            cancelled: self.cancelled,
-        };
-        let (history, activity_context, permission_mode) = match id {
-            Some(id) => {
-                let conversation = self.store.load(id)?;
-                let permission_mode = conversation
-                    .metadata
-                    .permission_mode
-                    .unwrap_or(PermissionMode::Ask);
-                let mut history = select_recent_history(&conversation.messages, self.history_limit);
-                let first_message_index = conversation.messages.len().saturating_sub(history.len());
-                let activities = conversation
-                    .activities
-                    .into_iter()
-                    .filter(|turn| turn.assistant_message_index >= first_message_index)
-                    .collect::<Vec<_>>();
-                super::annotate_interrupted_history(&mut history, first_message_index, &activities);
-                let activity_context = render_activity_context(&activities);
-                (history, activity_context, permission_mode)
-            }
-            None => (Vec::new(), String::new(), requested_permission_mode),
-        };
-        journal.record(turn,"turn_context",serde_json::json!({
-            "workspacePath":managed.conversation.as_ref().and_then(|c|c.metadata.workspace_path.as_deref()).or(new_workspace),
-            "permissionMode":permission_mode,"model":agent.model_name(),"agent":agent.name(),
-            "historyMode":if policy.is_some(){"managed"}else{"bounded"},
-            "applicationVersion":env!("CARGO_PKG_VERSION")
-        }))?;
+        let _ = (new_workspace, requested_permission_mode, self.history_limit);
+        // The session, including unfinished attempts, is the only context source.
+        // Excluding the current turn avoids duplicating the prompt/continuation.
+        let history = journal.model_history(Some(turn))?;
+        let metadata = journal.conversation()?.metadata;
+        let permission_mode = metadata.permission_mode.unwrap_or(PermissionMode::Ask);
+        journal.record(
+            turn,
+            "turn_context",
+            serde_json::json!({
+                "workspacePath":metadata.workspace_path,
+                "permissionMode":permission_mode,"model":agent.model_name(),"agent":agent.name(),
+                "historyMode":"session",
+                "applicationVersion":env!("CARGO_PKG_VERSION")
+            }),
+        )?;
         let mut sink_error = None;
+        let delivery_failed = std::cell::Cell::new(false);
         let mut collector = ActivityCollector::new();
         let mut latest_usage = None;
         let displayed_answer = std::cell::RefCell::new(String::new());
@@ -415,20 +442,9 @@ impl<'a> ConversationService<'a> {
         let activity_started_at = Instant::now();
         let mut static_context = crate::runtime::context::StaticContext {
             history: &history,
-            activity_context: (!activity_context.is_empty()).then_some(activity_context.as_str()),
+            activity_context: None,
         };
-        // A direct child budgets its frozen snapshot using its own provider. Do not
-        // run Atlas compaction inference while preparing the native dispatch.
-        let mut direct_snapshot = (self.runtime.is_direct_agent() && policy.is_some())
-            .then(|| crate::runtime::context::SnapshotContext(managed.prepared()));
-        let context: &mut dyn crate::runtime::context::RuntimeContext =
-            if let Some(snapshot) = direct_snapshot.as_mut() {
-                snapshot
-            } else if policy.is_some() {
-                &mut managed
-            } else {
-                &mut static_context
-            };
+        let context: &mut dyn crate::runtime::context::RuntimeContext = &mut static_context;
         let mut context = crate::runtime::context::CancellableContext {
             inner: context,
             cancelled: self.cancelled,
@@ -437,8 +453,8 @@ impl<'a> ConversationService<'a> {
             inner: &mut context,
             journal,
             turn,
-            store: self.store,
             conversation_id: id,
+            delivery_failed: &delivery_failed,
         };
         let answer = self.runtime.ask_stream_with_managed_context(
             prompt,
@@ -449,6 +465,7 @@ impl<'a> ConversationService<'a> {
                 on_delta: &mut |delta| {
                     if sink_error.is_none() {
                         sink_error = (callbacks.on_delta)(delta).err();
+                        delivery_failed.set(sink_error.is_some());
                         if sink_error.is_none() {
                             self.runtime.record_displayed_delta(delta);
                             displayed_answer.borrow_mut().push_str(delta);
@@ -458,6 +475,9 @@ impl<'a> ConversationService<'a> {
                 on_tool_event: &mut capture_event,
             },
         );
+        if answer.is_err() {
+            latest_usage = None;
+        }
         let interrupted = self.runtime.user_stop_requested()
             && self
                 .cancelled
@@ -494,92 +514,70 @@ impl<'a> ConversationService<'a> {
         if let Some(error) = sink_error {
             return Err(error);
         }
-        let answer = if interrupted { content } else { answer? };
+        // A send that never produced a valid response must leave no durable turn.
+        if !journal.is_persistent() {
+            return Err(answer
+                .err()
+                .unwrap_or_else(|| "Send was interrupted before a valid model response".into()));
+        }
+        let failure = if interrupted {
+            None
+        } else {
+            answer.as_ref().err().cloned()
+        };
+        let answer = if interrupted {
+            content
+        } else {
+            answer.unwrap_or(content)
+        };
         let additional_inputs = self.runtime.applied_user_inputs();
         let activity_duration_ms =
             u64::try_from(activity_started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut activity_turn = collector.into_unassociated_turn();
-        activity_turn.duration_ms = Some(activity_duration_ms);
-        activity_turn.interrupted = interrupted;
-        activity_turn.usage = latest_usage.clone();
-        let activities = activity_turn.records.clone();
-
-        let mut post_commit_error = None;
-        let metadata = match id {
-            Some(id) => self.store.append_turn_with_inputs_and_activity(
-                id,
-                prompt,
-                &additional_inputs,
-                &answer,
-                new_workspace,
-                Some(permission_mode),
-                activity_turn,
-            )?,
-            None => {
-                let metadata = self.store.create_session_turn(
-                    &journal.metadata()?,
-                    prompt,
-                    &additional_inputs,
-                    &answer,
-                    (new_workspace, permission_mode),
-                    activity_turn,
+        let mut metadata = journal.conversation()?.metadata;
+        let post_commit = (|| -> Result<(), String> {
+            journal.record(turn, "turn_summary", serde_json::json!({"durationMs":activity_duration_ms,"usage":latest_usage,"interrupted":interrupted || failure.is_some()}))?;
+            if id.is_none()
+                && failure.is_none()
+                && !interrupted
+                && !metadata.title_attempted
+                && !self.runtime.is_direct_agent()
+            {
+                journal.record(
+                    turn,
+                    "title_generation_started",
+                    serde_json::json!({"model":agent.model_name()}),
                 )?;
-                let title = if interrupted {
-                    None
-                } else if journal
-                    .record(
-                        turn,
-                        "title_generation_started",
-                        serde_json::json!({"model":agent.model_name()}),
-                    )
-                    .is_ok()
-                {
-                    let response = self.runtime.generate_conversation_title(prompt);
-                    let _=journal.record(turn,"title_generation_finished",serde_json::json!({"status":if response.is_ok(){"succeeded"}else{"failed"}}));
-                    response.ok().and_then(|raw| sanitize_title(&raw))
-                } else {
-                    None
-                };
-                match self
-                    .store
-                    .record_title_attempt(&metadata.id, title.as_deref())
-                {
-                    Ok(updated) => updated,
-                    Err(error) => {
-                        post_commit_error = Some(error);
-                        metadata
+                let response = self.runtime.generate_conversation_title(prompt);
+                journal.record(
+                    turn,
+                    "title_generation_finished",
+                    serde_json::json!({"status":if response.is_ok(){"succeeded"}else{"failed"}}),
+                )?;
+                metadata = journal.conversation()?.metadata;
+                if !metadata.title_attempted {
+                    if let Some(title) = response.ok().and_then(|raw| sanitize_title(&raw)) {
+                        metadata.title = title;
                     }
+                    metadata.title_attempted = true;
+                    journal.set_conversation_metadata(metadata.clone())?;
                 }
             }
-        };
-
-        let finalized = (|| {
-            journal.record(turn,"conversation_committed",serde_json::json!({"conversationId":metadata.id,"messageCount":metadata.message_count}))?;
-            Ok::<(), String>(())
+            Ok(())
         })();
-        if let Err(error) = finalized {
-            post_commit_error = Some(error);
-        }
-        let memory = match self.store.load_memory(&metadata.id) {
-            Ok(memory) => memory,
-            Err(error) => {
-                post_commit_error = Some(error);
-                None
-            }
-        };
         let mut result = ConversationAskResult {
-            memory,
+            failure,
+            memory: None,
             answer,
             additional_inputs,
             interrupted,
             metadata,
-            activities,
+            activities: collector.into_unassociated_turn().records,
             activity_duration_ms,
             usage: latest_usage,
             created: id.is_none(),
             persistence_warning: None,
         };
-        if let Some(error) = post_commit_error {
+        if let Err(error) = post_commit {
             result.warn_after_commit(&error);
         }
         Ok(result)

@@ -469,11 +469,15 @@ mod runtime_wakeup {
                 &mut |_| {},
             );
         finish.store(true, Ordering::SeqCst);
+        let result = result.unwrap();
         assert!(
-            result.is_err(),
-            "Stop must cancel the request even without memory compaction"
+            result
+                .failure
+                .as_deref()
+                .is_some_and(|error| error.contains("cancelled")),
+            "Cancellation must terminate the request and preserve accepted work"
         );
-        assert!(result.unwrap_err().contains("cancelled"));
+        assert_eq!(store.list().unwrap().len(), 1);
         // Measure cancellation latency, excluding durable journal setup before the signal.
         assert!(
             cancelled_at
@@ -483,7 +487,7 @@ mod runtime_wakeup {
                 .elapsed()
                 < Duration::from_secs(1)
         );
-        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.list().unwrap().len(), 1);
     }
     impl Tool for ImmediateTool {
         fn name(&self) -> &str {

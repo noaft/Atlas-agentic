@@ -71,17 +71,12 @@ impl DeepSeekProvider {
 }
 
 impl ModelProvider for DeepSeekProvider {
+    fn is_retryable_error(&self, error: &str) -> bool {
+        super::retry::is_transient(error) || matches!(error, RESOURCE_INTERRUPTION | EARLY_END)
+    }
+
     fn is_response_repairable(&self, error: &str) -> bool {
-        [
-            EMPTY_ANSWER,
-            REASONING_ONLY,
-            OUTPUT_LIMIT,
-            EARLY_END,
-            RESOURCE_INTERRUPTION,
-            ABORTED,
-            NATIVE_TOOL_CALLS,
-        ]
-        .contains(&error)
+        [EMPTY_ANSWER, REASONING_ONLY, NATIVE_TOOL_CALLS].contains(&error)
     }
 
     fn model_name(&self) -> Option<&str> {
@@ -864,7 +859,7 @@ mod tests {
         assert_eq!(
             messages,
             &vec![
-                json!({"role": "system", "content": "You are Atlas."}),
+                json!({"role": "system", "content": format!("You are Atlas.\n\n{}", include_str!("../../config/session-context-prompt.md"))}),
                 json!({"role": "user", "content": "Earlier question"}),
                 json!({"role": "assistant", "content": "Earlier answer"}),
                 json!({"role": "user", "content": "Newest question"}),

@@ -22,30 +22,17 @@ fn checkpoint(id: &ConversationId, messages: &[ConversationMessage]) -> MemoryCh
     }
 }
 #[test]
-fn checkpoint_is_loaded_replaced_atomically_and_moves_with_history() {
+fn disabled_compaction_creates_no_memory_artifact() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
     let meta = store.create_turn("first", "answer").unwrap();
+    let before = store.load(&meta.id).unwrap();
+    let cp = checkpoint(&meta.id, &before.messages);
+    let error = store.replace_memory(&meta.id, None, &cp).unwrap_err();
+    assert!(error.contains("disabled"));
     assert!(store.load_memory(&meta.id).unwrap().is_none());
-    let cp = checkpoint(&meta.id, &store.load(&meta.id).unwrap().messages);
-    store.replace_memory(&meta.id, None, &cp).unwrap();
-    assert_eq!(store.load_memory(&meta.id).unwrap(), Some(cp.clone()));
-    assert!(store.replace_memory(&meta.id, None, &cp).is_err());
-    let mut invalid = cp.clone();
-    invalid.checkpoint_id = "two".into();
-    invalid.blocks[0].start_index = 1;
-    assert!(store
-        .replace_memory(&meta.id, Some("one"), &invalid)
-        .is_err());
-    assert_eq!(store.load_memory(&meta.id).unwrap(), Some(cp));
-    store.append_turn(&meta.id, "next", "answer").unwrap();
-    assert!(store.load_memory(&meta.id).unwrap().is_some());
-    store.rename(&meta.id, "renamed").unwrap();
-    store.delete(&meta.id).unwrap();
-    assert!(dir
-        .path()
-        .join(format!("trash/{}.memory.json", meta.id))
-        .exists());
+    assert!(!dir.path().join("memory").exists());
+    assert_eq!(store.load(&meta.id).unwrap(), before);
 }
 #[test]
 fn execution_leases_are_per_conversation_and_release_on_drop() {
@@ -61,21 +48,16 @@ fn execution_leases_are_per_conversation_and_release_on_drop() {
 }
 
 #[test]
-fn publisher_failure_keeps_checkpoint_and_original_transcript() {
+fn existing_memory_checkpoint_cannot_override_session_history() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
     let meta = store.create_turn("first", "answer").unwrap();
     let cp = checkpoint(&meta.id, &store.load(&meta.id).unwrap().messages);
-    store.replace_memory(&meta.id, None, &cp).unwrap();
-    let failing = ConversationStore::at_with_index_publisher(dir.path().into(), |_, _| {
-        Err(std::io::Error::other("injected publish failure"))
-    });
-    let mut next = cp.clone();
-    next.checkpoint_id = "next".into();
-    assert!(failing
-        .replace_memory(&meta.id, Some("one"), &next)
-        .is_err());
-    assert_eq!(store.load_memory(&meta.id).unwrap(), Some(cp));
-    assert!(failing.delete(&meta.id).is_err());
-    assert!(store.load(&meta.id).unwrap().memory.is_some());
+    std::fs::create_dir(dir.path().join("memory")).unwrap();
+    let path = dir.path().join("memory").join(format!("{}.json", meta.id));
+    let original = serde_json::to_vec(&cp).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    assert!(store.load_memory(&meta.id).unwrap().is_none());
+    assert_eq!(store.load(&meta.id).unwrap().messages[0].content, "first");
+    assert_eq!(std::fs::read(path).unwrap(), original);
 }

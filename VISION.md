@@ -6,7 +6,7 @@ shared Rust core supporting both the desktop app and CLI.
 
 ## Current foundation
 
-The app already has local conversations, memory compaction, multiple model
+The app already has session-derived conversations and interrupted-work context, multiple model
 providers, runtime-controlled tools, Skills, MCP connections, and reusable agents.
 Users can invoke a saved agent with `/name task`; Atlas can also delegate with
 explicit tool grants, fork/task-only context, and wait/parallel execution.

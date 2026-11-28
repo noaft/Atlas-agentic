@@ -68,8 +68,9 @@ fn failed_turn_keeps_live_steps_and_retry_reuses_session_without_replaying_histo
     let result = ConversationService::new(&failed, &store, 40)
         .with_session_key("native-draft")
         .ask("first request", None, &mut |_| {});
-    assert!(result.is_err());
-    assert!(store.list().unwrap().is_empty());
+    let failed = result.unwrap();
+    assert!(failed.failure.is_some());
+    assert_eq!(store.list().unwrap().len(), 1);
     assert_eq!(executions.get(), 1);
     let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
     let journal = sessions
@@ -101,8 +102,9 @@ fn failed_turn_keeps_live_steps_and_retry_reuses_session_without_replaying_histo
     assert_eq!(executions.get(), 2);
     assert_eq!(sessions.find(&id).unwrap().unwrap(), directory);
     let saved = store.load(&id).unwrap();
-    assert_eq!(saved.messages.len(), 2);
-    assert_eq!(saved.messages[0].content, "retry request");
+    assert_eq!(saved.messages.len(), 4);
+    assert_eq!(saved.messages[0].content, "first request");
+    assert_eq!(saved.messages[2].content, "retry request");
     let journal = sessions
         .open(Some(&id), None, chrono::Utc::now().fixed_offset())
         .unwrap();
@@ -115,15 +117,30 @@ fn failed_turn_keeps_live_steps_and_retry_reuses_session_without_replaying_histo
     assert_eq!(events.last().unwrap().data["status"], "succeeded");
 }
 #[test]
-fn journal_is_created_before_streaming_begins() {
+fn accepted_tool_action_is_published_before_followup_answer_streaming() {
     let data = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(data.path().into());
     let runtime = runtime(false, Rc::new(Cell::new(0)));
     let mut live = false;
     ConversationService::new(&runtime, &store, 40)
         .ask("request", None, &mut |_| {
-            // The session must already exist while output is arriving, before chat persistence.
-            assert!(data.path().join("sessions/index.json").exists());
+            let chat = store
+                .list()
+                .unwrap()
+                .pop()
+                .expect("tool request already accepted");
+            let path = SessionStore::new(data.path(), ObservabilityConfig::default().session)
+                .unwrap()
+                .find(&chat.id)
+                .unwrap()
+                .unwrap();
+            let document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(document["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "tool_result"));
             live = true;
         })
         .unwrap();
@@ -169,40 +186,25 @@ fn a_journal_write_failure_blocks_tool_execution() {
                 },
             },
         );
-    assert!(result.is_err());
+    let saved = result.unwrap();
+    assert!(saved.failure.is_some());
+    assert!(saved.persistence_warning.is_some());
     assert_eq!(executions.get(), 0);
-    assert!(store.list().unwrap().is_empty());
+    assert!(store.list().is_err(), "damaged session must be reported");
+    assert!(events_dir.with_file_name("old-events").is_file());
 }
 
 #[test]
 fn committed_history_returns_metadata_with_warning_if_final_journal_writes_fail() {
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
     let data = tempfile::tempdir().unwrap();
-    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
-    let journal = sessions
-        .open(
-            None,
-            Some("commit-failure"),
-            chrono::Utc::now().fixed_offset(),
-        )
-        .unwrap();
-    let events = journal.path().to_owned();
-    drop(journal);
-    let changed = Arc::new(AtomicBool::new(false));
-    let store = ConversationStore::at_with_index_publisher(
-        data.path().into(),
-        move |source, destination| {
-            std::fs::rename(source, destination)?;
-            if !changed.swap(true, Ordering::SeqCst) {
-                std::fs::rename(&events, events.with_file_name("old-events"))?;
-                std::fs::create_dir(&events)?;
+    let store =
+        ConversationStore::at_with_index_publisher(data.path().into(), |source, destination| {
+            let document: serde_json::Value = serde_json::from_slice(&std::fs::read(source)?)?;
+            if document["events"].as_array().unwrap().last().unwrap()["kind"] == "turn_finished" {
+                return Err(std::io::Error::other("could not seal final turn"));
             }
-            Ok(())
-        },
-    );
+            std::fs::rename(source, destination)
+        });
     let executions = Rc::new(Cell::new(0));
     let runtime = runtime(false, executions.clone());
     let result = ConversationService::new(&runtime, &store, 40)
@@ -293,7 +295,7 @@ fn journal_health_is_checked_before_execution_control_mutations() {
 }
 
 #[test]
-fn deleting_a_conversation_archives_its_session_and_rolls_both_back_on_index_failure() {
+fn deleting_an_active_conversation_preserves_its_session_until_the_writer_exits() {
     let data = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(data.path().into());
     let runtime = runtime(false, Rc::new(Cell::new(0)));
@@ -302,16 +304,21 @@ fn deleting_a_conversation_archives_its_session_and_rolls_both_back_on_index_fai
         .unwrap();
     let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
     let directory = sessions.find(&result.metadata.id).unwrap().unwrap();
-    let failing = ConversationStore::at_with_index_publisher(data.path().into(), |_, _| {
-        Err(std::io::Error::other("injected publication failure"))
-    });
-    assert!(failing.delete(&result.metadata.id).is_err());
+    let active = sessions
+        .open(
+            Some(&result.metadata.id),
+            None,
+            chrono::Utc::now().fixed_offset(),
+        )
+        .unwrap();
+    assert!(store.delete(&result.metadata.id).is_err());
     assert!(store.load(&result.metadata.id).is_ok());
     assert_eq!(
         sessions.find(&result.metadata.id).unwrap().unwrap(),
         directory
     );
     assert!(directory.exists());
+    drop(active);
     store.delete(&result.metadata.id).unwrap();
     assert!(!directory.exists());
     assert!(sessions.find(&result.metadata.id).unwrap().is_none());

@@ -580,6 +580,8 @@ pub struct DeleteResult {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationAskResultDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     pub additional_inputs: Vec<atlas_agentic::turns::TurnInput>,
     pub interrupted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,6 +600,7 @@ pub struct ConversationAskResultDto {
 impl From<ConversationAskResult> for ConversationAskResultDto {
     fn from(result: ConversationAskResult) -> Self {
         Self {
+            failure: result.failure,
             additional_inputs: result.additional_inputs,
             interrupted: result.interrupted,
             process_warning: None,
@@ -1825,6 +1828,7 @@ mod tests {
         assert_eq!(loaded.activities[0].records[0].summary, "Thinking");
 
         let completed: ConversationAskResultDto = ConversationAskResult {
+            failure: None,
             additional_inputs: Vec::new(),
             interrupted: false,
             memory: None,
@@ -2212,8 +2216,8 @@ mod tests {
     }
 
     #[test]
-    fn native_stop_preserves_partial_but_window_teardown_does_not_create_history() {
-        use super::{parse_id, AskCallbacks};
+    fn native_initial_stop_and_window_teardown_do_not_save_unaccepted_send() {
+        use super::AskCallbacks;
         use crate::process_commands::ProcessContext;
         for explicit_stop in [true, false] {
             let dir = TempDir::new().unwrap();
@@ -2284,18 +2288,8 @@ mod tests {
                 Some(scope),
             );
             assert_eq!(displayed, "visible");
-            if explicit_stop {
-                let result = result.unwrap();
-                assert!(result.interrupted);
-                assert_eq!(result.answer, "visible");
-                let saved = store.load(&parse_id(&result.metadata.id).unwrap()).unwrap();
-                assert_eq!(saved.messages[1].content, "visible");
-                assert!(saved.activities[0].interrupted);
-                assert!(load_impl(&result.metadata.id, &state).unwrap().activities[0].interrupted);
-            } else {
-                assert!(result.is_err());
-                assert!(store.list().unwrap().is_empty());
-            }
+            assert!(result.is_err());
+            assert!(store.list().unwrap().is_empty());
         }
     }
 
@@ -2508,7 +2502,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failed_draft_background_remains_visible_until_client_reload() {
+    fn accepted_failed_background_work_keeps_its_saved_session_owner() {
         use super::AskCallbacks;
         use crate::process_commands::ProcessContext;
         let root = TempDir::new().unwrap();
@@ -2555,10 +2549,13 @@ mod tests {
             },
             Some(scope.clone()),
         );
-        assert!(result.is_err());
-        assert!(store.list().unwrap().is_empty());
+        let result = result.unwrap();
+        assert!(result.failure.is_some());
+        assert_eq!(store.list().unwrap().len(), 1);
         assert!(scope.list().unwrap()[0].running);
         state.processes.initialize("main").unwrap();
+        assert!(scope.list().unwrap()[0].running);
+        super::delete_impl(&result.metadata.id, &state).unwrap();
         assert!(scope.list().is_err());
     }
 
@@ -3671,12 +3668,12 @@ conversation_title_prompt = "Return a short title."
 
         let metadata_json = serde_json::to_string(&store.list().unwrap()).unwrap();
         let dto_json = serde_json::to_string(&first.metadata).unwrap();
-        let history = std::fs::read_to_string(
-            data_path
-                .join("conversations")
-                .join(format!("{}.jsonl", first.metadata.id)),
+        let sessions = atlas_agentic::sessions::SessionStore::new(
+            &data_path,
+            atlas_agentic::observability::ObservabilityConfig::default().session,
         )
         .unwrap();
+        let history = std::fs::read_to_string(sessions.find(&id).unwrap().unwrap()).unwrap();
         assert!(!metadata_json.contains(secret), "{metadata_json}");
         assert!(!dto_json.contains(secret), "{dto_json}");
         assert!(!history.contains(secret), "{history}");
@@ -3762,13 +3759,10 @@ conversation_title_prompt = "Return a short title."
         );
     }
     #[test]
-    fn task_validation_precedes_provider_setup_and_task_guard_matches_asks() {
+    fn disabled_compact_validation_precedes_provider_setup() {
         use atlas_agentic::tasks::{TaskRequest, COMPACT_TASK_ID};
         let data = TempDir::new().unwrap();
         let store = ConversationStore::at(data.path().join("history"));
-        let first = store
-            .create_turn_with_workspace("one", "answer", Some(data.path()))
-            .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let state = DesktopState::with_runtime_factory(
@@ -3776,37 +3770,21 @@ conversation_title_prompt = "Return a short title."
             40,
             Arc::new(move || {
                 seen.fetch_add(1, Ordering::SeqCst);
-                Err("fake provider failure".into())
+                Err("must not construct provider".into())
             }),
         );
-        assert_eq!(super::list_tasks()[0].id, COMPACT_TASK_ID);
-        let mut task = TaskRequest {
-            task_id: "unknown".into(),
-            arguments: serde_json::json!({}),
-            conversation_id: Some(first.id.clone()),
-        };
-        assert!(super::execute_task(task.clone(), &state, &mut |_| {})
-            .unwrap_err()
-            .contains("Unknown task"));
-        task.task_id = COMPACT_TASK_ID.into();
-        task.arguments = serde_json::json!({"bad": 1});
-        assert!(super::execute_task(task.clone(), &state, &mut |_| {})
-            .unwrap_err()
-            .contains("arguments"));
+        assert!(super::list_tasks().is_empty());
+        for task_id in ["unknown", COMPACT_TASK_ID] {
+            let task = TaskRequest {
+                task_id: task_id.into(),
+                arguments: serde_json::json!({}),
+                conversation_id: None,
+            };
+            assert!(super::execute_task(task, &state, &mut |_| {})
+                .unwrap_err()
+                .contains("Unknown task"));
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        task.arguments = serde_json::json!({});
-        let guard = state.active_requests.acquire(Some(&first.id)).unwrap();
-        assert!(super::execute_task(task.clone(), &state, &mut |_| {})
-            .unwrap_err()
-            .contains("already running"));
-        drop(guard);
-        assert!(super::execute_task(task.clone(), &state, &mut |_| {})
-            .unwrap_err()
-            .contains("fake provider failure"));
-        assert!(super::execute_task(task, &state, &mut |_| {})
-            .unwrap_err()
-            .contains("fake provider failure"));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
 

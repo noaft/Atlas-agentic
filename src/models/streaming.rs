@@ -28,10 +28,10 @@ pub(super) fn read_response(
         let response = tokio::select! {
             biased;
             _ = cancelled(interrupted) => return Err(INTERRUPTED.into()),
-            result = build(client).send() => result.map_err(|_| format!("{provider} stream request failed; check connection and endpoint"))?,
+            result = build(client).send() => result.map_err(|e| super::retry::transport_error(provider, "stream request", &e))?,
         };
         if !response.status().is_success() {
-            return Err(format!("{provider} stream request returned HTTP {}", response.status()));
+            return Err(super::retry::http_error(provider, "stream request", response.status()));
         }
         let mut response = response;
         let mut frames = Frames::default();
@@ -39,7 +39,7 @@ pub(super) fn read_response(
             let chunk = tokio::select! {
                 biased;
                 _ = cancelled(interrupted) => return Err(INTERRUPTED.into()),
-                result = response.chunk() => result.map_err(|_| "Provider stream could not be read")?,
+                result = response.chunk() => result.map_err(|e| super::retry::transport_error(provider, "stream read", &e))?,
             };
             match chunk {
                 Some(bytes) => if !frames.push(&bytes, on_event)? {return Ok(());},
@@ -70,10 +70,10 @@ pub(super) fn read_json_response(
         let response = tokio::select! {
             biased;
             _ = cancelled(interrupted) => return Err("Token counting interrupted".into()),
-            result = build(client).send() => result.map_err(|_| format!("{provider} token count failed; check connection and endpoint"))?,
+            result = build(client).send() => result.map_err(|e| super::retry::transport_error(provider, "token count", &e))?,
         };
         if !response.status().is_success() {
-            return Err(format!("{provider} token count returned HTTP {}", response.status()));
+            return Err(super::retry::http_error(provider, "token count", response.status()));
         }
         let mut response = response;
         let mut bytes = Vec::new();
@@ -81,7 +81,7 @@ pub(super) fn read_json_response(
             let chunk = tokio::select! {
                 biased;
                 _ = cancelled(interrupted) => return Err("Token counting interrupted".into()),
-                result = response.chunk() => result.map_err(|_| format!("{provider} token count could not be read"))?,
+                result = response.chunk() => result.map_err(|e| super::retry::transport_error(provider, "token count read", &e))?,
             };
             let Some(chunk) = chunk else { break };
             if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {

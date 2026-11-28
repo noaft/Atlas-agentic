@@ -1,7 +1,10 @@
 use super::{
     io, ContextCursor, SessionDocument, SessionDocumentRef, SessionEvent, SessionMetadata,
 };
-use crate::{conversations::ConversationId, observability::SessionConfig};
+use crate::{
+    conversations::{ConversationId, ConversationMetadata},
+    observability::SessionConfig,
+};
 use chrono::{DateTime, FixedOffset};
 use serde_json::{json, Value};
 use std::{
@@ -13,113 +16,162 @@ struct State {
     metadata: SessionMetadata,
     events: Vec<SessionEvent>,
     error: Option<String>,
+    persistent: bool,
+    appended_bytes: usize,
 }
 #[derive(Clone)]
 pub struct SessionJournal {
     path: PathBuf,
-    root: PathBuf,
-    config: SessionConfig,
+    store: super::SessionStore,
     state: Arc<Mutex<State>>,
-    _lease: Arc<File>,
+    _leases: Arc<(File, Option<File>)>,
 }
 impl SessionJournal {
-    pub(super) fn open(
-        root: PathBuf,
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn stage(
+        store: super::SessionStore,
         path: PathBuf,
-        id: &ConversationId,
+        id: ConversationId,
         first: DateTime<FixedOffset>,
-        config: SessionConfig,
+        draft_hash: Option<String>,
+        document: Option<SessionDocument>,
+        leases: (File, Option<File>),
     ) -> Result<Self, String> {
-        let lease = super::store::session_lease(&root, id)?;
-        let legacy_path = path.with_extension("");
-        let legacy_lease = super::legacy::lease(&root, &legacy_path)?;
-        let legacy_document = legacy_lease
-            .as_ref()
-            .map(|_| {
-                let document = super::legacy::read(&legacy_path, &config, id, first)?;
-                validate(&document, &config, id, first)?;
-                Ok::<_, String>(document)
-            })
-            .transpose()?;
-        let document = if path
-            .try_exists()
-            .map_err(|_| "Could not inspect session JSON")?
-        {
-            io::read::<SessionDocument>(&path, config.max_session_bytes)?
-        } else if let Some(document) = legacy_document.as_ref() {
-            SessionDocument {
-                version: 2,
-                metadata: document.metadata.clone(),
-                events: document.events.clone(),
-            }
-        } else {
-            SessionDocument {
-                version: 2,
-                metadata: SessionMetadata {
-                    version: 1,
-                    id: id.clone(),
-                    first_sent_at: first,
-                    last_sequence: 0,
-                    active_turn: None,
-                    last_finished_turn: None,
-                    context_cursor: Default::default(),
-                },
-                events: Vec::new(),
-            }
-        };
-        if let Some(legacy) = legacy_document {
-            if !document.events.starts_with(&legacy.events) {
+        let legacy = path.with_extension("");
+        if path.is_file() && legacy.exists() {
+            let root = store.root.join(&store.config.directory);
+            let _lease = super::legacy::lease(&root, &legacy)?;
+            let published = document.as_ref().ok_or("Missing published session")?;
+            let prior = super::legacy::read(
+                &legacy,
+                &store.config,
+                &id,
+                published.metadata.first_sent_at,
+            )?;
+            if !published.events.starts_with(&prior.events) {
                 return Err(
                     "Legacy session differs from its converted JSON; both copies retained".into(),
                 );
             }
         }
-        let metadata = validate(&document, &config, id, first)?;
+        let mut doc = document.unwrap_or_else(|| SessionDocument {
+            version: 2,
+            events: Vec::new(),
+            metadata: SessionMetadata {
+                version: 1,
+                id,
+                first_sent_at: first,
+                last_sequence: 0,
+                active_turn: None,
+                last_finished_turn: None,
+                context_cursor: Default::default(),
+                conversation: None,
+                draft_hash: None,
+            },
+        });
+        if let Some(hash) = draft_hash {
+            if doc
+                .metadata
+                .draft_hash
+                .as_ref()
+                .is_some_and(|existing| existing != &hash)
+            {
+                return Err("Session is owned by another draft".into());
+            }
+            doc.metadata.draft_hash = Some(hash);
+        }
+        let interrupted = doc.metadata.active_turn.clone();
         let journal = Self {
             path,
-            root,
-            config,
+            store,
             state: Arc::new(Mutex::new(State {
-                metadata,
-                events: document.events,
+                metadata: doc.metadata,
+                events: doc.events,
                 error: None,
+                persistent: false,
+                appended_bytes: 0,
             })),
-            _lease: Arc::new(lease),
+            _leases: Arc::new(leases),
         };
-        {
-            let state = journal
-                .state
-                .lock()
-                .map_err(|_| "Session state unavailable")?;
-            journal.publish(&state.metadata, &state.events)?;
-        }
-        if legacy_lease.is_some() {
-            // Stage the old directory atomically so interruption during recursive
-            // cleanup cannot leave a half-deleted source blocking the new file.
-            let staging = io::directory(&journal.root, Path::new(".legacy"))?
-                .join(format!("{id}.{}.session", uuid::Uuid::new_v4()));
-            std::fs::rename(&legacy_path, &staging)
-                .map_err(|_| "Could not stage converted session journal")?;
-            drop(legacy_lease);
-            if std::fs::remove_dir_all(staging).is_err() {
-                crate::diagnostics::event(
-                    "WARN",
-                    "session.legacy_cleanup_failed",
-                    json!({"sessionId":id}),
-                );
-            }
-        }
-        if let Some(turn) = journal.metadata()?.active_turn {
+        if let Some(turn) = interrupted {
             journal.record(&turn,"turn_recovered",json!({"status":"interrupted","reason":"Previous writer exited before completing this turn"}))?;
         }
         Ok(journal)
     }
+    pub fn is_persistent(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.persistent)
+    }
+    pub fn activate(&self) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "Session state unavailable")?;
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        if !state.persistent {
+            if let Err(error) = self.publish(&state.metadata, &state.events) {
+                state.error = Some(error.clone());
+                return Err(error);
+            }
+            state.persistent = true;
+        }
+        Ok(())
+    }
+    pub fn set_conversation_metadata(
+        &self,
+        mut metadata: ConversationMetadata,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "Session state unavailable")?;
+        if let Some(error) = &state.error {
+            return Err(error.clone());
+        }
+        if state.metadata.id != metadata.id {
+            return Err("Conversation metadata belongs to another session".into());
+        }
+        let mut title = json!(metadata.title);
+        crate::diagnostics::redact_artifact(&mut title);
+        metadata.title = title
+            .as_str()
+            .ok_or("Invalid conversation title")?
+            .to_owned();
+        let mut candidate = state.metadata.clone();
+        candidate.conversation = Some(metadata);
+        candidate.conversation =
+            Some(super::projection::conversation(&candidate, &state.events)?.metadata);
+        if state.persistent {
+            if let Err(error) = self.publish(&candidate, &state.events) {
+                state.error = Some(error.clone());
+                return Err(error);
+            }
+        }
+        state.metadata = candidate;
+        Ok(())
+    }
+    pub fn snapshot_events(&self) -> Result<Vec<SessionEvent>, String> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| "Session state unavailable")?
+            .events
+            .clone())
+    }
+    pub fn conversation(&self) -> Result<crate::conversations::Conversation, String> {
+        let state = self.state.lock().map_err(|_| "Session state unavailable")?;
+        super::projection::conversation(&state.metadata, &state.events)
+    }
+    pub fn model_history(
+        &self,
+        exclude_turn: Option<&str>,
+    ) -> Result<Vec<crate::conversations::ConversationMessage>, String> {
+        let state = self.state.lock().map_err(|_| "Session state unavailable")?;
+        super::projection::model_history(&state.events, exclude_turn)
+    }
+
     fn publish(&self, metadata: &SessionMetadata, events: &[SessionEvent]) -> Result<(), String> {
         let parent = self.path.parent().ok_or("Missing session directory")?;
+        let root = self.store.root.join(&self.store.config.directory);
         let relative = parent
-            .strip_prefix(&self.root)
+            .strip_prefix(&root)
             .map_err(|_| "Invalid session storage path")?;
-        io::directory(&self.root, relative)?;
+        io::directory(&root, relative)?;
         let document = SessionDocumentRef {
             version: 2,
             metadata,
@@ -129,11 +181,19 @@ impl SessionJournal {
             .map_err(|_| "Could not encode session JSON")?
             .len()
             .saturating_add(1)
-            > self.config.max_session_bytes
+            > self.store.config.max_session_bytes
         {
             return Err("Session JSON exceeds configured size limit".into());
         }
-        io::write(&self.path, &document, self.config.sync_each_event)
+        io::write(
+            &self.path,
+            &document,
+            self.store.config.sync_each_event,
+            self.store.publisher.as_ref(),
+        )
+    }
+    pub(crate) fn belongs_to(&self, root: &Path) -> bool {
+        self.store.root == root
     }
     pub fn id(&self) -> ConversationId {
         self.state
@@ -201,8 +261,22 @@ impl SessionJournal {
         }
         let result: Result<u64, String> = (|| {
             crate::diagnostics::redact_artifact(&mut data);
-            redact_embedded(&mut data, 0);
-            let truncated = bound(&mut data, self.config.max_text_chars);
+            if !matches!(
+                kind,
+                "turn_started" | "user_input_accepted" | "assistant" | "legacy_message"
+            ) {
+                redact_embedded(&mut data, 0);
+            }
+            let protect_text = matches!(
+                kind,
+                "turn_started"
+                    | "user_input_accepted"
+                    | "assistant"
+                    | "legacy_message"
+                    | "legacy_activity"
+                    | "saved_activity"
+            );
+            let truncated = !protect_text && bound(&mut data, self.store.config.max_text_chars);
             let sequence = state
                 .metadata
                 .last_sequence
@@ -220,17 +294,43 @@ impl SessionJournal {
             };
             let bytes =
                 serde_json::to_vec_pretty(&event).map_err(|_| "Could not encode session event")?;
-            if bytes.len().saturating_add(1) > self.config.max_event_bytes {
+            if bytes.len().saturating_add(1) > self.store.config.max_event_bytes {
                 return Err("Session event exceeds configured byte limit".into());
+            }
+            let appended_bytes = state.appended_bytes.saturating_add(bytes.len());
+            if !state.persistent && appended_bytes > self.store.config.max_session_bytes {
+                return Err("Staged session exceeds configured size limit".into());
             }
             let mut candidate = state.metadata.clone();
             apply(&mut candidate, &event)?;
+            if let Some(metadata) = candidate.conversation.as_mut() {
+                let interrupted_row = super::projection::interrupted_close(&event)
+                    && !state
+                        .events
+                        .iter()
+                        .rev()
+                        .take_while(|e| e.kind != "turn_started")
+                        .any(|e| {
+                            e.turn_id == event.turn_id
+                                && e.data.get("agentRunId").is_none()
+                                && matches!(e.kind.as_str(), "assistant" | "assistant_final")
+                                && e.data["status"] != "superseded"
+                        });
+                if interrupted_row || super::projection::message(&event)?.is_some() {
+                    metadata.message_count = metadata.message_count.saturating_add(1);
+                }
+                metadata.updated_at = metadata.updated_at.max(event.timestamp);
+            }
             state.events.push(event.clone());
-            if let Err(error) = self.publish(&candidate, &state.events) {
-                state.events.pop();
-                return Err(error);
+            if state.persistent || matches!(kind, "response_accepted" | "tool_call") {
+                if let Err(error) = self.publish(&candidate, &state.events) {
+                    state.events.pop();
+                    return Err(error);
+                }
+                state.persistent = true;
             }
             state.metadata = candidate;
+            state.appended_bytes = appended_bytes;
             let _trace = crate::diagnostics::session_trace(&event.session_id.to_string(), turn);
             crate::diagnostics::event(
                 "DEBUG",
@@ -246,10 +346,10 @@ impl SessionJournal {
     }
     pub fn events(&self) -> Result<Vec<SessionEvent>, String> {
         let metadata = self.metadata()?;
-        let document: SessionDocument = io::read(&self.path, self.config.max_session_bytes)?;
+        let document: SessionDocument = io::read(&self.path, self.store.config.max_session_bytes)?;
         validate(
             &document,
-            &self.config,
+            &self.store.config,
             &metadata.id,
             metadata.first_sent_at,
         )?;
@@ -266,8 +366,10 @@ fn apply(metadata: &mut SessionMetadata, event: &SessionEvent) -> Result<(), Str
     let late_child_completion = event.kind == "child_run_finished"
         && metadata.active_turn.is_none()
         && metadata.last_finished_turn.as_deref() == Some(&event.turn_id);
-    if event.kind != "turn_started"
-        && !late_child_completion
+    if !matches!(
+        event.kind.as_str(),
+        "turn_started" | "legacy_message" | "legacy_activity"
+    ) && !late_child_completion
         && metadata.active_turn.as_deref() != Some(&event.turn_id)
     {
         return Err("Session event belongs to another turn".into());
@@ -297,7 +399,7 @@ fn apply(metadata: &mut SessionMetadata, event: &SessionEvent) -> Result<(), Str
     metadata.last_sequence = event.sequence;
     Ok(())
 }
-fn validate(
+pub(super) fn validate(
     document: &SessionDocument,
     config: &SessionConfig,
     id: &ConversationId,
@@ -306,6 +408,7 @@ fn validate(
     let mut metadata = document.metadata.clone();
     if document.version != 2
         || metadata.version != 1
+        || metadata.conversation.as_ref().is_some_and(|m| m.id != *id)
         || metadata.id != *id
         || metadata.first_sent_at != first
     {

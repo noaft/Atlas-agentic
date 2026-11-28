@@ -43,6 +43,7 @@ struct ProtocolRepair<'a> {
 }
 
 pub struct Runtime {
+    model_retry_policy: crate::models::RetryPolicy,
     agents: AgentRegistry,
     pub(crate) direct_agent: Option<crate::direct_agent::DirectCommand>,
     tools: ToolRegistry,
@@ -63,6 +64,7 @@ pub struct RuntimeAskCallbacks<'a> {
 impl Runtime {
     pub fn new(agents: AgentRegistry) -> Self {
         Self {
+            model_retry_policy: Default::default(),
             agents,
             direct_agent: None,
             tools: ToolRegistry::empty(),
@@ -74,6 +76,11 @@ impl Runtime {
             #[cfg(any(unix, windows))]
             owned_process_scope: None,
         }
+    }
+
+    pub fn with_model_retry_policy(mut self, policy: crate::models::RetryPolicy) -> Self {
+        self.model_retry_policy = policy;
+        self
     }
 
     pub fn with_turn_control(mut self, control: crate::turns::TurnControl) -> Self {
@@ -307,7 +314,9 @@ impl Runtime {
             .ok_or_else(|| "no agent is registered".to_string())?;
         let tool_definitions = self.tools.definitions();
         let max_tool_calls = agent.max_tool_calls();
-        let max_protocol_repairs = agent.max_protocol_repairs();
+        let max_protocol_repairs = agent
+            .max_protocol_repairs()
+            .or(Some(self.model_retry_policy.max_retries));
 
         if let Some(control) = &self.turn_control {
             on_tool_event(&ToolEvent::RequestStarted {
@@ -320,10 +329,13 @@ impl Runtime {
         let mut tool_results = Vec::new();
         let mut latest_images: Vec<ImageData> = Vec::new();
         let mut protocol_repairs = 0_usize;
+        let mut repair_input: Option<String> = None;
+        let mut model_retries = 0_usize;
         let allow_plain_final = tool_definitions.is_empty();
         let mut first_model_request = true;
         let mut latest_usage = None;
         let mut wakeup_batch: Option<crate::executions::WakeupBatch> = None;
+        let mut recorded_wakeup: Option<String> = None;
         let mut control_result: Option<serde_json::Value> = None;
         let mut owned_executions = std::collections::HashMap::<String, (u32, String)>::new();
         let mut pending_executions = wakeup::ExecutionsGuard::new(self.execution_scope.clone());
@@ -342,11 +354,14 @@ impl Runtime {
                     wakeup_batch = self.execution_scope.claim()?;
                 }
                 if let Some(batch) = &wakeup_batch {
-                    context.record_step(
-                        "wakeup",
-                        serde_json::to_value(batch)
-                            .map_err(|_| "Could not encode session wakeup")?,
-                    )?;
+                    if recorded_wakeup.as_deref() != Some(&batch.batch_id) {
+                        context.record_step(
+                            "wakeup",
+                            serde_json::to_value(batch)
+                                .map_err(|_| "Could not encode session wakeup")?,
+                        )?;
+                        recorded_wakeup = Some(batch.batch_id.clone());
+                    }
                 }
                 for info in self.execution_scope.list()? {
                     if matches!(
@@ -390,7 +405,7 @@ impl Runtime {
             }
             if !self.applied_user_inputs().is_empty() {
                 let continuation = if protocol_repairs > 0 {
-                    input.clone()
+                    repair_input.as_ref().unwrap_or(&pending_request).clone()
                 } else {
                     pending_request.clone()
                 };
@@ -438,7 +453,32 @@ impl Runtime {
                 protocol_repairs = 0;
                 continue;
             }
-            let prepared = prepared?;
+            let prepared = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) if agent.is_retryable_error(&error) => {
+                    context.record_step("model_error", serde_json::json!({"phase":"preflight","error":error,"retryable":true,"retryAttempt":model_retries,"exhausted":model_retries >= self.model_retry_policy.max_retries}))?;
+                    if model_retries >= self.model_retry_policy.max_retries {
+                        return Err(error);
+                    }
+                    model_retries += 1;
+                    let _ = self.model_retry_policy.wait(model_retries, &|| {
+                        context.check_cancelled().is_err()
+                            || self.check_turn().is_err()
+                            || self
+                                .run_control
+                                .as_ref()
+                                .is_some_and(|c| c.check().is_err())
+                            || self.turn_control.as_ref().is_some_and(|c| c.has_pending())
+                    });
+                    self.check_turn()?;
+                    context.check_cancelled()?;
+                    continue;
+                }
+                Err(error) => {
+                    context.record_step("model_error", serde_json::json!({"phase":"preflight","error":error,"retryable":false,"exhausted":true}))?;
+                    return Err(error);
+                }
+            };
             if let Some(control) = &self.run_control {
                 control.check()?;
             }
@@ -508,10 +548,13 @@ impl Runtime {
             if final_stream.progress_preview.is_some() {
                 on_tool_event(&ToolEvent::ProgressPreview { message: None });
             }
-            if let Ok(response) = &response_result {
-                latest_usage = response.usage.clone();
+            latest_usage = response_result
+                .as_ref()
+                .ok()
+                .and_then(|response| response.usage.clone());
+            if response_result.is_ok() {
                 on_tool_event(&ToolEvent::Usage {
-                    usage: response.usage.clone(),
+                    usage: latest_usage.clone(),
                 });
             }
             self.check_turn()?;
@@ -528,7 +571,29 @@ impl Runtime {
                 Err(error) if agent.is_response_repairable(&error) => {
                     (std::mem::take(&mut final_stream.response), Some(error))
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let retryable = agent.is_retryable_error(&error);
+                    context.record_step("model_error", serde_json::json!({"callId":call_id,"phase":"inference","error":error,"retryable":retryable,"retryAttempt":model_retries,"exhausted":!retryable || model_retries >= self.model_retry_policy.max_retries}))?;
+                    if !retryable || model_retries >= self.model_retry_policy.max_retries {
+                        return Err(error);
+                    }
+                    if !final_stream.emitted_content.is_empty() {
+                        on_tool_event(&ToolEvent::ResponseReset);
+                    }
+                    model_retries += 1;
+                    let _ = self.model_retry_policy.wait(model_retries, &|| {
+                        context.check_cancelled().is_err()
+                            || self.check_turn().is_err()
+                            || self
+                                .run_control
+                                .as_ref()
+                                .is_some_and(|c| c.check().is_err())
+                            || self.turn_control.as_ref().is_some_and(|c| c.has_pending())
+                    });
+                    self.check_turn()?;
+                    context.check_cancelled()?;
+                    continue;
+                }
             };
             let parsed = if let Some(error) = response_error {
                 Err(error)
@@ -540,6 +605,7 @@ impl Runtime {
             let output = match parsed {
                 Ok(output) => output,
                 Err(error) => {
+                    context.record_step("model_error", serde_json::json!({"callId":call_id,"phase":"protocol","error":"Model reply did not match the runtime protocol","retryable":true,"retryAttempt":protocol_repairs,"exhausted":max_protocol_repairs.is_some_and(|limit| protocol_repairs >= limit)}))?;
                     if max_protocol_repairs.is_some_and(|limit| protocol_repairs >= limit) {
                         return Err(error);
                     }
@@ -553,6 +619,7 @@ impl Runtime {
                         &error,
                         protocol_repairs,
                     )?;
+                    repair_input = Some(input.clone());
                     crate::diagnostics::event(
                         "INFO",
                         "protocol.repair",
@@ -565,6 +632,8 @@ impl Runtime {
             };
             context.check_cancelled()?;
             self.execution_scope.check_open()?;
+            context.record_step("response_accepted", serde_json::json!({"callId":call_id}))?;
+            model_retries = 0;
             protocol_repairs = 0;
             if let Some(batch) = wakeup_batch.take() {
                 self.execution_scope.ack(&batch.batch_id)?;

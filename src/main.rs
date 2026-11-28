@@ -11,7 +11,6 @@ use atlas_agentic::{
     permissions::{AuthorizationDecision, AuthorizationRequest, ToolAuthorizer},
     render_conversation, render_conversation_metadata, render_conversation_summary, render_help,
     settings::SettingsStore,
-    tasks::{TaskOutcome, TaskRegistry, TaskRequest, COMPACT_TASK_ID},
     AppResult,
 };
 
@@ -35,36 +34,11 @@ fn run_command(command: AppResult) -> Result<(), String> {
             prompt,
             conversation_id,
         } => run_ask(&prompt, conversation_id.as_ref())?,
-        AppResult::ConversationCompact { id } => {
-            let effective = resolve_settings_for_agent(
-                &SettingsStore::from_user_config()?.load()?,
-                Path::new("agents/atlas.toml"),
-            )?;
-            let store = ConversationStore::from_user_data()?;
-            let workspace = std::env::current_dir().map_err(|e| e.to_string())?;
-            let runtime = build_runtime_with_settings(
-                &workspace,
-                Path::new("agents/atlas.toml"),
-                &effective,
-            )?;
-            let service = ConversationService::new(&runtime, &store, effective.history_limit);
-            let result = TaskRegistry::builtins().run(
-                TaskRequest {
-                    task_id: COMPACT_TASK_ID.into(),
-                    arguments: serde_json::json!({}),
-                    conversation_id: Some(id),
-                },
-                &service,
-                None,
-                &mut |progress| {
-                    eprintln!(
-                        "Compacting context: {}/{}",
-                        progress.completed_blocks, progress.total_blocks
-                    )
-                },
-            )?;
-            let TaskOutcome::Compaction(result) = result.outcome;
-            println!("{}", result.message);
+        AppResult::ConversationCompact { .. } => {
+            return Err(
+                "Conversation compaction is disabled; context comes from the complete session"
+                    .into(),
+            );
         }
         AppResult::ConversationList => {
             let conversations = ConversationStore::from_user_data()?.list()?;
@@ -114,8 +88,14 @@ fn run_ask(prompt: &str, id: Option<&ConversationId>) -> Result<(), String> {
         Path::new("agents/atlas.toml"),
     )?;
     let store = ConversationStore::from_user_data()?;
-    let workspace = std::env::current_dir()
+    let starting_directory = std::env::current_dir()
         .map_err(|error| format!("failed to resolve current directory: {error}"))?;
+    let saved = id.map(|id| store.load(id)).transpose()?;
+    let workspace = saved
+        .as_ref()
+        .and_then(|chat| chat.metadata.workspace_path.clone())
+        .unwrap_or(starting_directory);
+    let workspace = atlas_agentic::conversations::validate_workspace(&workspace)?;
     let executions = atlas_agentic::executions::ToolExecutionManager::with_persistence(
         store.data_root().join("tool-executions"),
     )?;
@@ -131,34 +111,39 @@ fn run_ask(prompt: &str, id: Option<&ConversationId>) -> Result<(), String> {
     let service = ConversationService::new(&runtime, &store, settings.history_limit);
     let authorizer = TerminalAuthorizer::new();
     let mut stdout = std::io::stdout();
-    let result = service.ask_with_permission_authorizer(
+    let result = service.ask_with_workspace_permission_authorizer_and_fallible_sink(
         prompt,
         id,
+        Some(&workspace),
         settings.default_permission_mode,
-        &authorizer,
-        &mut |delta| {
-            print!("{delta}");
-            let _ = stdout.flush();
-        },
-        &mut |event| match event {
-            atlas_agentic::permissions::ToolEvent::Progress { message } => {
-                eprintln!("Progress: {message}")
-            }
-            atlas_agentic::permissions::ToolEvent::ContextStatus { status }
-                if !status.available =>
-            {
-                eprintln!("Context: {}", status.message)
-            }
-            atlas_agentic::permissions::ToolEvent::ResponseReset => {
-                println!(
+        atlas_agentic::conversations::AskCallbacks {
+            authorizer: &authorizer,
+            on_delta: &mut |delta| {
+                print!("{delta}");
+                stdout
+                    .flush()
+                    .map_err(|error| format!("Could not display response: {error}"))
+            },
+            on_tool_event: &mut |event| match event {
+                atlas_agentic::permissions::ToolEvent::Progress { message } => {
+                    eprintln!("Progress: {message}")
+                }
+                atlas_agentic::permissions::ToolEvent::ContextStatus { status }
+                    if !status.available =>
+                {
+                    eprintln!("Context: {}", status.message)
+                }
+                atlas_agentic::permissions::ToolEvent::ResponseReset => {
+                    println!(
                     "\n[Atlas is correcting its response; previous partial answer discarded.]\n"
                 );
-            }
-            atlas_agentic::permissions::ToolEvent::Compaction { progress } => eprintln!(
-                "Compacting context: {}/{}",
-                progress.completed_blocks, progress.total_blocks
-            ),
-            _ => {}
+                }
+                atlas_agentic::permissions::ToolEvent::Compaction { progress } => eprintln!(
+                    "Compacting context: {}/{}",
+                    progress.completed_blocks, progress.total_blocks
+                ),
+                _ => {}
+            },
         },
     )?;
     if let Some(warning) = &result.persistence_warning {
@@ -166,6 +151,9 @@ fn run_ask(prompt: &str, id: Option<&ConversationId>) -> Result<(), String> {
     }
     executions.bind_persistence_owner(&owner, &result.metadata.id.to_string())?;
     println!("\n{}", render_conversation_metadata(&result.metadata));
+    if let Some(error) = result.failure {
+        return Err(error);
+    }
     Ok(())
 }
 

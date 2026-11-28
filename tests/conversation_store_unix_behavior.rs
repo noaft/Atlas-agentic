@@ -78,27 +78,19 @@ fn storage_permissions_are_private_with_permissive_umask() {
         if !existing_root {
             assert_mode(root.parent().unwrap(), 0o700);
         }
-        assert_mode(&root.join("conversations"), 0o700);
-        assert_mode(&root.join("activities"), 0o700);
-        assert_mode(&root.join("conversations.json"), 0o600);
+        let sessions = atlas_agentic::sessions::SessionStore::new(
+            &root,
+            atlas_agentic::observability::ObservabilityConfig::default().session,
+        )
+        .unwrap();
+        let path = sessions.find(&metadata.id).unwrap().unwrap();
+        assert_mode(path.parent().unwrap(), 0o700);
+        assert_mode(&path, 0o600);
         assert_mode(&root.join("conversations.lock"), 0o600);
-        assert_mode(
-            &root
-                .join("conversations")
-                .join(format!("{}.jsonl", metadata.id)),
-            0o600,
-        );
-        assert_mode(
-            &root
-                .join("activities")
-                .join(format!("{}.jsonl", metadata.id)),
-            0o600,
-        );
         let trash_path = store.delete(&metadata.id).unwrap();
         assert_mode(&root.join("trash"), 0o700);
         assert_mode(&trash_path, 0o600);
-        assert_mode(&root.join("conversations.json"), 0o600);
-        assert_eq!(*temporary_modes.lock().unwrap(), vec![0o600; 3]);
+        assert_eq!(*temporary_modes.lock().unwrap(), vec![0o600; 2]);
     }
 }
 
@@ -138,19 +130,18 @@ fn failed_partial_history_append_preserves_existing_conversation() {
             let data = tempfile::tempdir().unwrap();
             let store = ConversationStore::at(data.path().join("data"));
             let metadata = store.create_turn("saved input", "saved answer").unwrap();
-            let history_path = data
-                .path()
-                .join("data/conversations")
-                .join(format!("{}.jsonl", metadata.id));
+            let sessions = atlas_agentic::sessions::SessionStore::new(
+                store.data_root(),
+                atlas_agentic::observability::ObservabilityConfig::default().session,
+            )
+            .unwrap();
+            let history_path = sessions.find(&metadata.id).unwrap().unwrap();
             let mut original_history = fs::read(&history_path).unwrap();
             if !trailing_newline {
                 assert_eq!(original_history.pop(), Some(b'\n'));
                 fs::write(&history_path, &original_history).unwrap();
             }
             let original = store.load(&metadata.id).unwrap();
-            let index_path = data.path().join("data/conversations.json");
-            let original_index = fs::read(&index_path).unwrap();
-
             // Only this subprocess changes resource limits or signal handling. The
             // kernel accepts 16 appended bytes, then rejects the remaining JSON.
             let mut old_limit = libc::rlimit {
@@ -182,7 +173,6 @@ fn failed_partial_history_append_preserves_existing_conversation() {
             );
             assert_eq!(store.load(&metadata.id).unwrap(), original);
             assert_eq!(fs::read(&history_path).unwrap(), original_history);
-            assert_eq!(fs::read(&index_path).unwrap(), original_index);
         }
     }
 }

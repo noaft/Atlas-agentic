@@ -217,7 +217,7 @@ fn embedded_json_credentials_are_redacted_in_context_continuations() {
 }
 
 #[test]
-fn index_growth_is_rejected_before_publishing_an_unreadable_index() {
+fn session_discovery_remains_independent_of_the_legacy_index_limit() {
     let data = tempfile::tempdir().unwrap();
     let mut config = ObservabilityConfig::default().session;
     config.max_index_bytes = 1024;
@@ -239,7 +239,8 @@ fn index_growth_is_rejected_before_publishing_an_unreadable_index() {
             }
         }
     }
-    assert!(rejected);
+    assert!(!rejected);
+    assert!(!data.path().join("sessions/index.json").exists());
     let id = first.unwrap();
     assert!(store.find(&id).unwrap().is_some());
     assert!(store
@@ -358,7 +359,7 @@ fn legacy_journal_converts_on_open_without_losing_events_and_recovers_interrupti
     assert!(journal
         .path()
         .ends_with(format!("2026/11/23/080910123456_{id}.json")));
-    assert!(!old.exists());
+    assert!(old.is_dir());
     assert_eq!(store.find(&id).unwrap().unwrap(), journal.path());
     let value: serde_json::Value =
         serde_json::from_slice(&fs::read(journal.path()).unwrap()).unwrap();
@@ -420,7 +421,7 @@ fn dated_directory_contains_complete_session_json_without_subdirectories() {
 }
 
 #[test]
-fn interrupted_conversion_reopens_published_file_and_removes_legacy_copy() {
+fn interrupted_conversion_reopens_published_file_and_retains_legacy_copy() {
     let data = tempfile::tempdir().unwrap();
     let (store, id, old) = legacy_session(data.path(), false);
     let metadata: serde_json::Value =
@@ -436,7 +437,7 @@ fn interrupted_conversion_reopens_published_file_and_removes_legacy_copy() {
     let journal = store
         .open(Some(&id), None, at("2026-11-24T00:00:00Z"))
         .unwrap();
-    assert!(!old.exists());
+    assert!(old.is_dir());
     assert_eq!(journal.events().unwrap().len(), 2);
 }
 
@@ -484,7 +485,7 @@ fn divergent_legacy_copy_is_not_deleted_after_interrupted_conversion() {
 }
 
 #[test]
-fn archive_retains_both_formats_until_interrupted_conversion_is_finished() {
+fn archive_and_restore_move_both_original_and_imported_formats() {
     let data = tempfile::tempdir().unwrap();
     let (store, id, old) = legacy_session(data.path(), false);
     let metadata: serde_json::Value =
@@ -498,10 +499,6 @@ fn archive_retains_both_formats_until_interrupted_conversion_is_finished() {
         serde_json::to_vec(&json!({"version":2,"metadata":metadata,"events":[event]})).unwrap(),
     )
     .unwrap();
-    assert!(store.archive(&id).is_err());
-    assert!(file.is_file());
-    assert!(old.is_dir());
-    assert!(store.find(&id).unwrap().is_some());
     drop(
         store
             .open(Some(&id), None, at("2026-11-24T00:00:00Z"))
@@ -510,11 +507,13 @@ fn archive_retains_both_formats_until_interrupted_conversion_is_finished() {
     let archive = store.archive(&id).unwrap().unwrap();
     assert!(!file.exists());
     assert!(!old.exists());
+    assert!(store.find(&id).unwrap().is_none());
     assert!(store
         .open(Some(&id), None, at("2026-11-24T00:00:00Z"))
         .is_err());
     archive.restore().unwrap();
     assert!(file.is_file());
+    assert!(old.is_dir());
     assert_eq!(
         store
             .open(Some(&id), None, at("2026-11-24T00:00:00Z"))
@@ -524,4 +523,425 @@ fn archive_retains_both_formats_until_interrupted_conversion_is_finished() {
             .len(),
         2
     );
+}
+
+#[test]
+fn staged_continuation_does_not_change_saved_data_until_acceptance() {
+    let data = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let first = at("2026-11-24T08:00:00Z");
+    let journal = store.stage(None, Some("owner"), first).unwrap();
+    let id = journal.id();
+    let path = journal.path().to_owned();
+    let turn = journal.start_turn("hello").unwrap();
+    assert!(!path.exists());
+    assert!(store.find(&id).unwrap().is_none());
+    journal
+        .record(&turn, "response_accepted", json!({}))
+        .unwrap();
+    journal.finish_turn(&turn, "succeeded").unwrap();
+    let bytes = fs::read(&path).unwrap();
+    drop(journal);
+    let staged = store.stage(None, Some("owner"), first).unwrap();
+    assert_eq!(staged.id(), id);
+    let turn = staged.start_turn("unaccepted").unwrap();
+    staged.finish_turn(&turn, "failed").unwrap();
+    drop(staged);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn model_projection_preserves_exact_text_and_unconfirmed_effects() {
+    let data = tempfile::tempdir().unwrap();
+    let mut config = ObservabilityConfig::default().session;
+    config.max_text_chars = 32;
+    let store = SessionStore::new(data.path(), config).unwrap();
+    let journal = store.open(None, None, at("2026-11-24T08:00:00Z")).unwrap();
+    let input = "full text  ".repeat(200);
+    let turn = journal.start_turn(&input).unwrap();
+    journal
+        .record(
+            &turn,
+            "tool_call",
+            json!({"tool":"write","arguments":"{}","sequence":0}),
+        )
+        .unwrap();
+    journal
+        .record(&turn, "tool_started", json!({"tool":"write","sequence":0}))
+        .unwrap();
+    journal
+        .record(
+            &turn,
+            "assistant",
+            json!({"content":"discard this","status":"superseded"}),
+        )
+        .unwrap();
+    journal.finish_turn(&turn, "failed").unwrap();
+    let current = journal.start_turn("current").unwrap();
+    let history = journal.model_history(Some(&current)).unwrap();
+    assert_eq!(history[0].content, input);
+    let context = history
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(context.contains("unknown"), "{context}");
+    assert!(!context.contains("discard this"));
+    assert!(!context.contains("current"));
+}
+
+#[test]
+fn incomplete_turn_is_readable_during_lease_and_activity_timestamps_stay_stable() {
+    use atlas_agentic::conversations::ConversationStore;
+    let data = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let chats = ConversationStore::at(data.path().into());
+    let journal = chats
+        .stage_session(&sessions, None, None, at("2026-11-24T08:00:00Z"))
+        .unwrap();
+    let turn = journal.start_turn("Inspect").unwrap();
+    journal
+        .record(
+            &turn,
+            "tool_call",
+            json!({"sequence":0,"tool":"read_file","arguments":"{}"}),
+        )
+        .unwrap();
+    journal
+        .record(&turn, "model_error", json!({"error":"timeout"}))
+        .unwrap();
+    journal.finish_turn(&turn, "failed").unwrap();
+    let first = chats.load(&journal.id()).unwrap();
+    assert_eq!(first.messages.len(), 2);
+    assert!(first.activities[0].interrupted);
+    assert_eq!(chats.list().unwrap(), vec![first.metadata.clone()]);
+    assert_eq!(chats.load(&journal.id()).unwrap(), first);
+    assert_eq!(
+        journal
+            .metadata()
+            .unwrap()
+            .conversation
+            .unwrap()
+            .message_count,
+        2
+    );
+}
+
+#[test]
+fn legacy_history_overlays_truncated_committed_trace_without_duplicating_messages() {
+    use atlas_agentic::conversations::{
+        ConversationMessage, ConversationMetadata, ConversationStore, MessageRole,
+    };
+    for with_marker in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        let time = at("2026-11-24T08:00:00Z");
+        let sessions =
+            SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+        let journal = sessions.open(None, None, time).unwrap();
+        let id = journal.id();
+        let turn = journal
+            .start_turn(if with_marker {
+                "truncated"
+            } else {
+                "truncated full question"
+            })
+            .unwrap();
+        journal
+            .record(
+                &turn,
+                "tool_call",
+                json!({"tool":"read_file","sequence":0,"arguments":"{}"}),
+            )
+            .unwrap();
+        journal
+        .record(
+            &turn,
+            "tool_result",
+            json!({"tool":"read_file","sequence":0,"success":true,"details":"original evidence"}),
+        )
+        .unwrap();
+        journal
+        .record(
+            &turn,
+            "assistant",
+            json!({"content":if with_marker {"truncated answer"} else {"truncated answer and more"},"status":"succeeded"}),
+        )
+        .unwrap();
+        if with_marker {
+            journal
+                .record(&turn, "conversation_committed", json!({"messageCount":2}))
+                .unwrap();
+            journal.finish_turn(&turn, "succeeded").unwrap();
+        }
+        let saved_at = chrono::Utc::now();
+        let file = journal.path().to_owned();
+        let original = fs::read(&file).unwrap();
+        drop(journal);
+        let meta = ConversationMetadata {
+            id: id.clone(),
+            title: "Original title".into(),
+            title_attempted: true,
+            created_at: time.to_utc(),
+            updated_at: time.to_utc(),
+            message_count: 2,
+            workspace_path: None,
+            permission_mode: None,
+        };
+        fs::write(
+            data.path().join("conversations.json"),
+            serde_json::to_vec(&json!({"version":1,"conversations":[meta]})).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir(data.path().join("conversations")).unwrap();
+        let history = data
+            .path()
+            .join("conversations")
+            .join(format!("{id}.jsonl"));
+        let rows = [
+            (MessageRole::User, "truncated full question"),
+            (MessageRole::Assistant, "truncated answer and more"),
+        ]
+        .into_iter()
+        .map(|(role, content)| {
+            serde_json::to_string(&ConversationMessage {
+                role,
+                content: content.into(),
+                created_at: saved_at,
+            })
+            .unwrap()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&history, &rows).unwrap();
+        let store = ConversationStore::at(data.path().into());
+        let staged = store
+            .stage_session(&sessions, Some(&id), None, time)
+            .unwrap();
+        assert_eq!(staged.conversation().unwrap().messages.len(), 2);
+        let model = staged.model_history(None).unwrap();
+        assert_eq!(model.len(), if with_marker { 4 } else { 5 });
+        assert_eq!(model[0].content, "truncated full question");
+        assert!(model[2].content.contains("original evidence"));
+        assert_eq!(model[3].content, "truncated answer and more");
+        drop(staged);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        store.rename(&id, "New title").unwrap();
+        assert_eq!(fs::read_to_string(&history).unwrap(), rows);
+        assert_eq!(store.load(&id).unwrap().messages.len(), 2);
+        store.delete(&id).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(!history.exists());
+        assert_eq!(
+            fs::read_to_string(data.path().join("trash").join(format!("{id}.jsonl"))).unwrap(),
+            rows
+        );
+        fs::remove_dir_all(data.path().join("trash")).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.load(&id).is_err());
+    }
+}
+
+#[test]
+fn saved_id_continuation_preserves_original_draft_binding() {
+    let data = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let time = at("2026-11-24T08:00:00Z");
+    let journal = store.open(None, Some("draft-owner"), time).unwrap();
+    let id = journal.id();
+    drop(journal);
+    let journal = store.open(Some(&id), Some("saved-owner"), time).unwrap();
+    assert_eq!(journal.id(), id);
+    drop(journal);
+    assert_eq!(
+        store.stage(None, Some("draft-owner"), time).unwrap().id(),
+        id
+    );
+}
+
+#[test]
+fn child_evidence_retains_run_identity_and_precise_error() {
+    let data = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let journal = store.open(None, None, at("2026-11-24T08:00:00Z")).unwrap();
+    let turn = journal.start_turn("review").unwrap();
+    journal.record(&turn,"tool_result",json!({"agentRunId":"child-run-42","tool":"read_file","success":false,"details":"file\nmissing:  exact reason"})).unwrap();
+    let history = journal.model_history(None).unwrap();
+    assert!(history[1].content.contains("child-run-42"));
+    assert!(history[1].content.contains("file\nmissing:  exact reason"));
+}
+
+#[test]
+fn context_projects_validated_progress_as_intent_and_excludes_stream_previews() {
+    let data = tempfile::tempdir().unwrap();
+    let store = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let journal = store.open(None, None, at("2026-11-24T08:00:00Z")).unwrap();
+    let turn = journal.start_turn("review").unwrap();
+    journal
+        .record(
+            &turn,
+            "progress_preview",
+            json!({"message":"unfinished preview"}),
+        )
+        .unwrap();
+    journal
+        .record(&turn, "progress", json!({"message":"checking records"}))
+        .unwrap();
+    let history = journal.model_history(None).unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[1].content.contains("checking records"));
+    assert!(history[1].content.contains("not a completed action"));
+}
+
+#[test]
+fn legacy_draft_recovers_native_authority_from_its_root_turn() {
+    use atlas_agentic::{conversations::ConversationStore, permissions::PermissionMode};
+    let data = tempfile::tempdir().unwrap();
+    let owner = tempfile::tempdir().unwrap();
+    let path = owner.path().canonicalize().unwrap();
+    let store = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let time = at("2026-11-24T08:00:00Z");
+    let original = store.open(None, Some("old-draft"), time).unwrap();
+    let turn = original.start_turn("old send").unwrap();
+    original
+        .record(
+            &turn,
+            "turn_context",
+            json!({"workspacePath":path,"permissionMode":"workspace"}),
+        )
+        .unwrap();
+    original.finish_turn(&turn, "failed").unwrap();
+    let later = original.start_turn("restricted send").unwrap();
+    original
+        .record(
+            &later,
+            "turn_context",
+            json!({"workspacePath":path,"permissionMode":"ask"}),
+        )
+        .unwrap();
+    original.finish_turn(&later, "failed").unwrap();
+    let bytes = fs::read(original.path()).unwrap();
+    let file = original.path().to_owned();
+    drop(original);
+    let chats = ConversationStore::at(data.path().into());
+    let staged = chats
+        .stage_session(&store, None, Some("old-draft"), time)
+        .unwrap();
+    let metadata = staged.conversation().unwrap().metadata;
+    assert_eq!(metadata.workspace_path, Some(path));
+    assert_eq!(metadata.permission_mode, Some(PermissionMode::Ask));
+    drop(staged);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn abandoned_tool_turn_shows_activity_without_a_new_send() {
+    use atlas_agentic::conversations::ConversationStore;
+    let data = tempfile::tempdir().unwrap();
+    let chats = ConversationStore::at(data.path().into());
+    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let journal = chats
+        .stage_session(&sessions, None, None, at("2026-11-24T08:00:00Z"))
+        .unwrap();
+    let id = journal.id();
+    let turn = journal.start_turn("act").unwrap();
+    journal
+        .record(
+            &turn,
+            "tool_call",
+            json!({"tool":"write","arguments":"{}","sequence":0}),
+        )
+        .unwrap();
+    journal
+        .record(&turn, "tool_started", json!({"tool":"write","sequence":0}))
+        .unwrap();
+    let bytes = fs::read(journal.path()).unwrap();
+    let file = journal.path().to_owned();
+    drop(journal);
+    let saved = chats.load(&id).unwrap();
+    assert!(saved.activities[0].interrupted);
+    assert!(saved.activities[0]
+        .records
+        .iter()
+        .any(|r| r.tool.as_deref() == Some("write")));
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(fs::read(file).unwrap(), bytes);
+}
+
+#[test]
+fn literal_json_chat_messages_keep_spacing_and_noncredential_fields() {
+    let data = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let journal = sessions
+        .open(None, None, at("2026-11-24T08:00:00Z"))
+        .unwrap();
+    let text = r#" { "token": 12, "name": "hello" } "#;
+    let turn = journal.start_turn(text).unwrap();
+    journal
+        .record(
+            &turn,
+            "assistant",
+            json!({"content":text,"status":"succeeded"}),
+        )
+        .unwrap();
+    for msg in journal.model_history(None).unwrap() {
+        assert_eq!(msg.content, text);
+    }
+}
+
+#[test]
+fn a_corrupt_session_does_not_prevent_new_drafts_or_hide_its_own_failure() {
+    let data = tempfile::tempdir().unwrap();
+    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let time = at("2026-11-24T08:00:00Z");
+    let broken = sessions.open(None, Some("original"), time).unwrap();
+    fs::write(broken.path(), "incomplete").unwrap();
+    let id = broken.id();
+    drop(broken);
+    assert!(sessions.stage(None, Some("another"), time).is_ok());
+    assert!(sessions.stage(Some(&id), None, time).is_err());
+    assert!(sessions.stage(None, Some("original"), time).is_err());
+}
+
+#[test]
+fn historical_activity_exposes_each_terminal_error_once() {
+    use atlas_agentic::conversations::ConversationStore;
+    let data = tempfile::tempdir().unwrap();
+    let store = ConversationStore::at(data.path().into());
+    let sessions = SessionStore::new(data.path(), ObservabilityConfig::default().session).unwrap();
+    let journal = store
+        .stage_session(&sessions, None, None, at("2026-11-24T08:00:00Z"))
+        .unwrap();
+    for reason in ["tool quota exceeded", "provider unavailable"] {
+        let turn = journal.start_turn("continue").unwrap();
+        journal
+            .record(&turn, "response_accepted", json!({}))
+            .unwrap();
+        if reason == "provider unavailable" {
+            journal
+                .record(&turn, "model_error", json!({"error":reason}))
+                .unwrap();
+        }
+        journal
+            .record(
+                &turn,
+                "turn_finished",
+                json!({"status":"failed","error":reason}),
+            )
+            .unwrap();
+    }
+    let saved = store.load(&journal.id()).unwrap();
+    for (activity, reason) in saved
+        .activities
+        .iter()
+        .zip(["tool quota exceeded", "provider unavailable"])
+    {
+        assert_eq!(
+            activity
+                .records
+                .iter()
+                .filter(|r| r.summary.contains(reason))
+                .count(),
+            1
+        );
+    }
 }

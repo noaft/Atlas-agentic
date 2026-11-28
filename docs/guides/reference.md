@@ -72,7 +72,6 @@ cargo run -- ask --conversation <id> "continue our discussion"
 cargo run -- conversation list
 cargo run -- conversation show <id>
 cargo run -- conversation rename <id> "My project"
-cargo run -- conversation compact <id>
 cargo run -- conversation delete <id>
 ```
 
@@ -81,7 +80,7 @@ Replies stream by default; `--stream` remains an explicit alias. `--stream` and
 Conversation lists show newest updates first, with IDs, titles, timestamps, and
 message counts; `show` includes saved roles, content, and UTC timestamps.
 
-`cargo run -- help` and conversation management (except compaction) work without
+`cargo run -- help` and conversation management work without
 an API key or agent configuration. The CLI uses your current directory as its
 starting folder. `ATLAS_CONFIG_DIR` overrides the settings directory for tests.
 
@@ -475,27 +474,25 @@ SSE POST responses; persistent GET streams, stream resumption, automatic session
 restart and explicit session DELETE are not implemented. Cleanup terminates owned server process groups on Unix and process
 trees through a kill-on-close Job Object on Windows.
 
-## History and memory
+## Session history and model context
 
-Conversations are stored locally outside the repository. Atlas keeps original
-history and compacts older context when usable model limits are available. Set
-missing combined context/output limits in Settings. Overrides belong to a model
-and provider endpoint; changing endpoints does not reuse old limits. Providers
-that report only an input limit do not establish a combined context capacity.
-Summary requests consume model tokens.
+Each chat is stored in one dated session JSON outside the repository. Metadata,
+messages, tool activity, model errors and interrupted attempts live together;
+chat history and Activity are computed from that file. Legacy history remains
+readable and is imported on mutation without deleting the old files.
 
-The ring beside Send shows the latest chat-model call's input plus output usage,
-with exact token details on hover, focus, or tap. It excludes title and summary
-requests and does not add repeated tool calls together. Cached/reasoning tokens
-are counted once according to each provider's usage fields. Missing usage,
-unknown combined capacity, or a different selected provider/model shows an em
-dash. Older saved readings without provider identity load but remain unattributed.
+Initial sends are staged in memory until a valid model response; a request that
+never gets that far is not saved. After work begins, failures are retained and the
+next manual message carries the preceding tool results and errors. Transient
+model/preflight failures retry five additional times, with interruptible backoff;
+completed tools never replay. Exhaustion pauses the chat until another message.
 
-For manual compaction, type `/` in the desktop composer and select **/compact**,
-or use the CLI command above. Sending literal `/compact` uses ordinary chat;
-selecting the built-in task runs compaction. Saved agent `/name task` commands
-use separate direct-agent dispatch. Recent exchanges remain intact. Deleted
-conversations move to local trash for manual recovery.
+Compaction is disabled. Complete session-derived context is budget-checked before
+inference and fails explicitly if too large. There are no new memory files or
+summary requests. The context ring shows the latest chat-model input/output usage
+and retains provider/source identity; absent usage or unknown capacity stays
+unknown. Saved agent `/name task` dispatch remains available. Deleted sessions
+move to local trash for manual recovery.
 
 For tasks with multiple steps, Atlas includes a brief user-facing message with
 its next tool request to explain the action and its purpose. This uses an optional
@@ -509,10 +506,9 @@ arguments are never shown as commentary. Only complete, validated messages on
 valid tool requests become committed updates before tool approval or execution.
 A message describes intent, not proof that the tool succeeded or that the user
 approved execution.
-Successful turns save updates in activity JSONL and collapsed Activity details;
-later turns receive them through the existing bounded context and compaction
-path. Explicit Stop retains a marked partial answer and Activity; other failed
-turns save neither chat messages nor activity. The automatic "Preparing answer"
+Activated turns save progress and tool results in the session; collapsed Activity
+and later model context are computed from these events. Failed and stopped work
+retains its actual outcomes and incomplete status. The automatic "Preparing answer"
 label stays hidden. The CLI writes committed updates to stderr
 and the final answer to stdout.
 During a request, the desktop shows only the latest requested tool in one compact
@@ -579,7 +575,7 @@ ATLAS_LOG_STDERR=1 npm --prefix desktop run tauri dev
 
 Find an `operation.failed` entry and use its `requestId` to follow the related
 operations and model calls. This diagnostic log is separate from saved chat
-activity; failed requests are logged even though they are not saved as messages.
+activity; initial unsent requests are technical errors, while accepted failed work is retained in its session.
 Restart the app after changing logging environment variables.
 
 ## Development
@@ -613,9 +609,10 @@ limits, CLI lifetime, cancellation semantics and report paging.
 
 ## Session journals and debug policy
 
-Submitted chats create one complete JSON file per session at
-`sessions/YYYY/MM/DD/HHMMSSffffff_<session-uuid>.json` under the data root, separate
-from committed chat history and rotating technical logs. See the
+Accepted chats use one complete JSON file at
+`sessions/YYYY/MM/DD/HHMMSSffffff_<session-uuid>.json` under the data root.
+This is the authoritative chat source, with no separate conversation, Activity
+or memory writes. Technical diagnostic logs remain separate and rotating. See the
 [session and log contract](../architecture/sessions.md) for layout, recovery,
 context cursors and privacy. Defaults live in `config/observability.toml`;
 `ATLAS_OBSERVABILITY_CONFIG` can select a complete replacement TOML policy.

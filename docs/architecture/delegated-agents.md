@@ -39,7 +39,7 @@ Every call explicitly supplies tools, including an empty array for a model-only 
 
 Child tools retain the owning chat's workspace and permission-mode snapshot. Full access does not elevate OS permissions. Giving `exec_command` grants general shell capability, including file writes: omit it from read-only workers. Skills/instructions cannot grant tools.
 
-`fork` freezes the parent's effective model context: selected history, existing compaction summary blocks, bounded activity and current pending request/tool continuation. It does not reconstruct original messages already represented by compaction, copy parent system authority, or follow subsequent conversation updates. Screenshot attachments are not copied. `task_only` receives its task without parent conversation/history. Neither mode carries private memory from earlier runs.
+`fork` freezes the parent's effective model context: session-derived history and historical evidence, plus the current pending request/tool continuation. Compaction is disabled in active chat flows. It does not copy parent system authority or follow subsequent conversation updates. Screenshot attachments are not copied. `task_only` receives its task without parent conversation/history. Neither mode carries private memory from earlier runs.
 
 Known child model limits are checked before each model request, including repair/tool continuations. A snapshot that does not fit fails explicitly; the protected snapshot is never silently truncated or compacted by replaying tools. Unknown capacities remain unknown.
 
@@ -123,7 +123,7 @@ chat registry, applied after process/delegation registration.
 The existing native `ask` endpoint retains request identity, authoritative saved
 workspace/permission mode, channel cancellation, draft promotion and
 ConversationService persistence. A direct turn takes an unmodified fork snapshot
-of saved memory and remaining history, avoiding parent-model compaction. Completion
+of session-derived history and evidence, without parent-model inference. Completion
 renders the structured report deterministically; failure does not become a
 successful answer. Explicit Stop retains the existing interrupted-prefix rules.
 Run approvals and usage stay attached to the child. The controller requests

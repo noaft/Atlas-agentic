@@ -81,3 +81,37 @@ pub(super) fn read(
         events,
     })
 }
+
+// On explicit deletion move legacy originals with their imported session.
+// A stale row in the read-only legacy index then has no history to resurrect.
+pub(super) fn archive_paths(
+    root: &Path,
+    trash: &Path,
+    id: &ConversationId,
+) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>, String> {
+    let mut moves = Vec::new();
+    for (directory, source_suffix, archive_suffix) in [
+        ("conversations", "jsonl", "jsonl"),
+        ("activities", "jsonl", "activity.jsonl"),
+        ("memory", "json", "memory.json"),
+    ] {
+        let parent = root.join(directory);
+        if !parent
+            .try_exists()
+            .map_err(|_| "Could not inspect legacy directory")?
+        {
+            continue;
+        }
+        io::directory(root, Path::new(directory))?;
+        let file = parent.join(format!("{id}.{source_suffix}"));
+        match fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                moves.push((file, trash.join(format!("{id}.{archive_suffix}"))))
+            }
+            Ok(_) => return Err("Unsafe legacy conversation file".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("Could not inspect legacy conversation file".into()),
+        }
+    }
+    Ok(moves)
+}

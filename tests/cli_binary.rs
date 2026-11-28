@@ -186,20 +186,26 @@ fn model_failure_logs_correlated_errors_without_credentials_or_prompt() {
     fixture.install_agent();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = thread::spawn(move || loop {
-        let (mut socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let request = read_request(&mut socket);
-        // Context budgeting may discover model limits before the chat request.
-        if request["models"] == true {
-            let body = r#"{"data":[]}"#;
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            continue;
+    let server = thread::spawn(move || {
+        let mut failures = 0;
+        loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let request = read_request(&mut socket);
+            // Context budgeting may discover model limits before the chat request.
+            if request["models"] == true {
+                let body = r#"{"data":[]}"#;
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                continue;
+            }
+            socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            failures += 1;
+            if failures == 6 {
+                break;
+            }
         }
-        socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-        break;
     });
     let output = fixture
         .command()
@@ -309,13 +315,14 @@ fn management_commands_render_and_update_local_conversations_without_provider_se
             .unwrap(),
     );
     assert!(stdout.contains(&format!("Conversation: {id} | Untitled conversation")));
+    let saved_messages = store.load(&newer.id).unwrap().messages;
     assert!(stdout.contains(&format!(
         "user [{}]\nNewer question",
-        newer.created_at.to_rfc3339()
+        saved_messages[0].created_at.to_rfc3339()
     )));
     assert!(stdout.contains(&format!(
         "assistant [{}]\nNewer answer",
-        newer.created_at.to_rfc3339()
+        saved_messages[1].created_at.to_rfc3339()
     )));
     let stdout = successful_stdout(
         fixture
@@ -343,7 +350,7 @@ fn management_commands_render_and_update_local_conversations_without_provider_se
         .data
         .path()
         .join("trash")
-        .join(format!("{id}.jsonl"));
+        .join(format!("{id}.session"));
     assert_eq!(
         stdout,
         format!(
@@ -535,7 +542,7 @@ fn cli_recovers_empty_deepseek_stream_after_a_command_without_running_it_twice()
 }
 
 #[test]
-fn continuation_uses_supplied_id_and_configured_recent_history_without_retitle() {
+fn continuation_uses_supplied_id_and_full_session_history_without_retitle() {
     let fixture = CliFixture::new();
     fixture.install_agent();
     let server = FakeDeepSeek::new();
@@ -563,6 +570,8 @@ fn continuation_uses_supplied_id_and_configured_recent_history_without_retitle()
     assert_eq!(
         &request["messages"].as_array().unwrap()[1..],
         &[
+            json!({"role":"user","content":"Old question"}),
+            json!({"role":"assistant","content":"Old answer"}),
             json!({"role":"user","content":"Recent question"}),
             json!({"role":"assistant","content":"Recent answer"}),
             json!({"role":"user","content":"Continue please"}),
@@ -612,7 +621,7 @@ fn ask_uses_saved_provider_full_history_and_current_directory_workspace() {
     assert!(
         stdout.contains(&format!(
             "Workspace: {}",
-            fixture.workspace.path().display()
+            fixture.workspace.path().canonicalize().unwrap().display()
         )),
         "{stdout}"
     );
@@ -632,7 +641,15 @@ fn ask_uses_saved_provider_full_history_and_current_directory_workspace() {
         .as_str()
         .unwrap();
     assert!(metadata_only.contains("execution_id"));
-    assert!(!metadata_only.contains(&fixture.workspace.path().display().to_string()));
+    assert!(!metadata_only.contains(
+        &fixture
+            .workspace
+            .path()
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string()
+    ));
     let continuation = server.request();
     let content: Value = serde_json::from_str(
         continuation["messages"].as_array().unwrap().last().unwrap()["content"]
@@ -648,7 +665,10 @@ fn ask_uses_saved_provider_full_history_and_current_directory_workspace() {
     .unwrap();
     assert_eq!(
         output["result"]["text"],
-        format!("Workspace: {}", fixture.workspace.path().display())
+        format!(
+            "Workspace: {}",
+            fixture.workspace.path().canonicalize().unwrap().display()
+        )
     );
 }
 
@@ -970,7 +990,7 @@ fn read_request(socket: &mut TcpStream) -> Value {
 }
 
 #[test]
-fn cli_reports_when_automatic_compaction_capacity_is_unknown() {
+fn cli_reports_unknown_capacity_without_compaction() {
     let fixture = CliFixture::new();
     fixture.install_agent();
     let server = FakeDeepSeek::new();
@@ -980,7 +1000,7 @@ fn cli_reports_when_automatic_compaction_capacity_is_unknown() {
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Automatic compaction unavailable"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Model capacity unknown"));
 }
 
 #[test]
@@ -1004,4 +1024,52 @@ fn cli_resolves_provider_and_model_fallback_from_the_agent_before_starting_runti
     let stdout = successful_stdout(output);
     assert!(stdout.contains("Hello from Atlas"));
     assert!(stdout.contains("Atlas greeting"));
+}
+
+#[test]
+fn legacy_compact_command_reports_disabled_before_provider_setup() {
+    let fixture = CliFixture::new();
+    let output = fixture
+        .command()
+        .args([
+            "conversation",
+            "compact",
+            "00000000-0000-4000-8000-000000000001",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("compaction is disabled"), "{stderr}");
+    assert!(!stderr.contains("API_KEY"));
+}
+
+#[test]
+fn continuation_executes_tools_in_saved_workspace_instead_of_cli_cwd() {
+    let fixture = CliFixture::new();
+    fixture.install_agent();
+    let server = FakeDeepSeek::new();
+    let saved_workspace = tempfile::tempdir().unwrap();
+    let saved = fixture
+        .store()
+        .create_turn_with_workspace("old", "answer", Some(saved_workspace.path()))
+        .unwrap();
+    let output = fixture
+        .ask_command(&server)
+        .args([
+            "ask",
+            "--conversation",
+            &saved.id.to_string(),
+            "report workspace",
+        ])
+        .output()
+        .unwrap();
+    let stdout = successful_stdout(output);
+    assert!(
+        stdout.contains(&format!(
+            "Workspace: {}",
+            saved_workspace.path().canonicalize().unwrap().display()
+        )),
+        "{stdout}"
+    );
 }

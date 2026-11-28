@@ -280,10 +280,7 @@ impl AgentCatalog {
     }
 }
 fn reserved_command(name: &str) -> bool {
-    crate::tasks::TaskRegistry::builtins()
-        .descriptors()
-        .iter()
-        .any(|task| task.command.eq_ignore_ascii_case(name))
+    crate::tasks::TaskRegistry::builtins().reserves_command(name)
 }
 
 fn list_scope(root: &Dir, scope: &str) -> Result<Vec<AgentInfo>, String> {

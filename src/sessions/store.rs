@@ -1,24 +1,23 @@
-use super::{io, writer::SessionJournal};
+use super::{io, writer, SessionDocument, SessionJournal, SessionMetadata};
 use crate::{conversations::ConversationId, observability::SessionConfig};
 use chrono::{DateTime, FixedOffset};
 use fs2::FileExt;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    fs::{self, File},
     path::{Path, PathBuf},
+    sync::Arc,
 };
-#[derive(Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
-    version: u32,
-    sessions: BTreeMap<String, DateTime<FixedOffset>>,
-    drafts: BTreeMap<String, String>,
-}
+
+pub(super) type Publish = dyn Fn(&Path, &Path) -> std::io::Result<()> + Send + Sync;
+
 #[derive(Clone)]
 pub struct SessionStore {
     pub(super) root: PathBuf,
     pub(super) config: SessionConfig,
+    pub(super) publisher: Arc<Publish>,
 }
 impl SessionStore {
     pub fn new(root: &Path, config: SessionConfig) -> Result<Self, String> {
@@ -26,228 +25,410 @@ impl SessionStore {
         Ok(Self {
             root: root.to_owned(),
             config,
+            publisher: Arc::new(|from, to| fs::rename(from, to)),
         })
     }
+
+    pub(crate) fn with_publisher(mut self, publisher: Arc<Publish>) -> Self {
+        self.publisher = publisher;
+        self
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.root.join(&self.config.directory)
+    }
+
     pub fn open(
         &self,
         id: Option<&ConversationId>,
         draft: Option<&str>,
-        first_sent_at: DateTime<FixedOffset>,
+        first: DateTime<FixedOffset>,
+    ) -> Result<SessionJournal, String> {
+        let journal = self.stage(id, draft, first)?;
+        journal.activate()?;
+        Ok(journal)
+    }
+
+    pub fn stage(
+        &self,
+        id: Option<&ConversationId>,
+        draft: Option<&str>,
+        first: DateTime<FixedOffset>,
     ) -> Result<SessionJournal, String> {
         let root = io::directory(&self.root, Path::new(&self.config.directory))?;
-        let _lock = index_lock(&root)?;
-        let path = root.join("index.json");
-        let mut index = if path.exists() {
-            let index: Index = io::read(&path, self.config.max_index_bytes)?;
+        // A saved UUID already identifies the owner. Continuing it under a
+        // new process scope must preserve its original draft binding.
+        let draft = if id.is_some() { None } else { draft };
+        let hash = draft.map(|key| format!("{:x}", Sha256::digest(key.as_bytes())));
+        let draft_lease = hash
+            .as_ref()
+            .map(|key| lease(&root, &format!("draft-{key}")))
+            .transpose()?;
+        let id = match (id, &hash) {
+            (Some(id), _) => id.clone(),
+            (None, Some(hash)) => self.draft_id(hash)?,
+            (None, None) => ConversationId::new(),
+        };
+        let session_lease = lease(&root, &id.to_string())?;
+        if self.archived_path(&id).exists() {
+            return Err("Session has been archived".into());
+        }
+        let existing = self.find(&id)?;
+        let (path, document) = if let Some(path) = existing {
+            let document = self.read_path(&path, &id)?;
+            (path.with_extension("json"), Some(document))
+        } else {
+            (root.join(relative_path(first, &id)), None)
+        };
+        SessionJournal::stage(
+            self.clone(),
+            path,
+            id,
+            first,
+            hash,
+            document,
+            (session_lease, draft_lease),
+        )
+    }
+
+    fn draft_id(&self, hash: &str) -> Result<ConversationId, String> {
+        // A native draft can locate its own file even when the document is
+        // damaged. Avoid parsing every transcript on the normal resume path.
+        let bytes = Sha256::digest(hash.as_bytes());
+        let mut uuid = [0; 16];
+        uuid.copy_from_slice(&bytes[..16]);
+        let preferred = ConversationId::parse(
+            &uuid::Builder::from_custom_bytes(uuid)
+                .into_uuid()
+                .to_string(),
+        )?;
+        let paths = self.paths()?;
+        if paths.iter().any(|(id, _)| id == &preferred) {
+            return Ok(preferred);
+        }
+        let index = self.directory().join("index.json");
+        if index.exists() {
+            #[derive(Deserialize)]
+            struct LegacyIndex {
+                version: u32,
+                drafts: BTreeMap<String, ConversationId>,
+            }
+            let index: LegacyIndex = io::read(&index, self.config.max_index_bytes)?;
             if index.version != 1 {
                 return Err("Unsupported session index version".into());
             }
-            index
-        } else {
-            Index {
-                version: 1,
-                ..Default::default()
+            if let Some(id) = index
+                .drafts
+                .get(hash)
+                .filter(|id| paths.iter().any(|(key, _)| key == *id))
+            {
+                return Ok(id.clone());
             }
-        };
-        let draft = draft.map(|key| format!("{:x}", Sha256::digest(key.as_bytes())));
-        let draft_id = draft
-            .as_ref()
-            .and_then(|key| index.drafts.get(key))
-            .map(|id| ConversationId::parse(id))
-            .transpose()
-            .map_err(|_| "Invalid session draft identity")?;
-        let id = id.cloned().or(draft_id).unwrap_or_default();
-        let first = *index
-            .sessions
-            .get(&id.to_string())
-            .unwrap_or(&first_sent_at);
-        let relative = relative_path(first, &id);
-        io::directory(&root, relative.parent().ok_or("Missing session directory")?)?;
-        let journal = SessionJournal::open(
-            root.clone(),
-            root.join(relative),
-            &id,
-            first,
-            self.config.clone(),
-        )?;
-        index.sessions.insert(id.to_string(), first);
-        if let Some(draft) = draft {
-            index.drafts.insert(draft, id.to_string());
         }
-        self.publish_index(&path, &index)?;
-        Ok(journal)
-    }
-    fn publish_index(&self, path: &Path, index: &Index) -> Result<(), String> {
-        if serde_json::to_vec_pretty(index)
-            .map_err(|_| "Could not encode session index")?
-            .len()
-            .saturating_add(1)
-            > self.config.max_index_bytes
-        {
-            return Err(
-                "Session index exceeds configured byte limit; previous index retained".into(),
-            );
+        // Explicitly migrated or older randomly named drafts are located by
+        // their own metadata. A damaged unrelated file cannot claim this key.
+        #[derive(Deserialize)]
+        struct Header {
+            metadata: SessionMetadata,
         }
-        io::write(path, index, self.config.sync_each_event)
+        for (id, path) in paths {
+            if path.extension().is_none() {
+                continue;
+            }
+            match io::read::<Header>(&path, self.config.max_session_bytes) {
+                Ok(doc) if doc.metadata.draft_hash.as_deref() == Some(hash) => return Ok(id),
+                Ok(_) => {}
+                Err(_) => crate::diagnostics::event(
+                    "WARN",
+                    "session.unreadable_metadata",
+                    serde_json::json!({"sessionId":id}),
+                ),
+            }
+        }
+        Ok(if self.archived_path(&preferred).exists() {
+            ConversationId::new()
+        } else {
+            preferred
+        })
     }
     pub fn find(&self, id: &ConversationId) -> Result<Option<PathBuf>, String> {
-        let root = self.root.join(&self.config.directory);
-        let path = root.join("index.json");
-        if !path.exists() {
+        Ok(self
+            .paths()?
+            .into_iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, path)| path))
+    }
+
+    pub(crate) fn conversation(
+        &self,
+        id: &ConversationId,
+    ) -> Result<Option<crate::conversations::Conversation>, String> {
+        let Some(path) = self.find(id)? else {
+            return Ok(None);
+        };
+        self.project_published(id, &path)
+    }
+
+    fn project_published(
+        &self,
+        id: &ConversationId,
+        path: &Path,
+    ) -> Result<Option<crate::conversations::Conversation>, String> {
+        let mut document = self.read_path(path, id)?;
+        if document.metadata.conversation.is_none() {
             return Ok(None);
         }
-        let index: Index = io::read(&path, self.config.max_index_bytes)?;
-        if index.version != 1 {
-            return Err("Unsupported session index version".into());
+        if document.metadata.active_turn.is_some() && self.writer_absent(id)? {
+            // The previous writer might have finished between the snapshot and
+            // lease check. Refresh before projecting an interruption.
+            let fresh = self.read_path(path, id)?;
+            let same_turn = fresh.metadata.active_turn == document.metadata.active_turn
+                && fresh.metadata.last_sequence == document.metadata.last_sequence;
+            document = fresh;
+            if same_turn {
+                let last = document
+                    .events
+                    .last()
+                    .ok_or("Missing active session turn")?;
+                document.events.push(super::SessionEvent {
+                    version: 1,
+                    session_id: id.clone(),
+                    turn_id: last.turn_id.clone(),
+                    sequence: last.sequence.saturating_add(1),
+                    timestamp: last.timestamp,
+                    kind: "turn_recovered".into(),
+                    data: serde_json::json!({"status":"interrupted"}),
+                    truncated: false,
+                });
+            }
         }
-        index
-            .sessions
-            .get(&id.to_string())
-            .map(|first| {
-                let path = root.join(relative_path(*first, id));
-                match std::fs::symlink_metadata(&path) {
-                    Ok(_) => Ok(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(path.with_extension(""))
-                    }
-                    Err(_) => Err("Could not inspect session JSON".into()),
+        super::projection::conversation(&document.metadata, &document.events).map(Some)
+    }
+
+    fn writer_absent(&self, id: &ConversationId) -> Result<bool, String> {
+        let path = self.directory().join(".locks").join(format!("{id}.lock"));
+        match io::options().read(true).open(path) {
+            Ok(lock) => match FileExt::try_lock_shared(&lock) {
+                Ok(()) => Ok(true),
+                Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                    Ok(false)
                 }
-            })
-            .transpose()
+                Err(_) => Err("Could not check session writer lease".into()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(_) => Err("Could not inspect session writer lease".into()),
+        }
+    }
+
+    pub(crate) fn configured_at(
+        &self,
+        time: chrono::DateTime<chrono::Utc>,
+    ) -> DateTime<FixedOffset> {
+        self.config.at(time)
+    }
+
+    pub(crate) fn conversation_list(
+        &self,
+    ) -> Result<Vec<crate::conversations::ConversationMetadata>, String> {
+        let mut list = Vec::new();
+        for (id, path) in self.paths()? {
+            if let Some(conversation) = self.project_published(&id, &path)? {
+                list.push(conversation.metadata);
+            }
+        }
+        Ok(list)
+    }
+
+    /// Inspect only canonical date components and UUID filenames. Dated files
+    /// stay discoverable after upgrades, crashes, or loss of the legacy index.
+    fn paths(&self) -> Result<Vec<(ConversationId, PathBuf)>, String> {
+        let root = self.directory();
+        if !root
+            .try_exists()
+            .map_err(|_| "Could not inspect session directory")?
+        {
+            return Ok(Vec::new());
+        }
+        io::directory(&self.root, Path::new(&self.config.directory))?;
+        let mut parents = vec![root];
+        for width in [4, 2, 2] {
+            let mut children = Vec::new();
+            for parent in parents {
+                for entry in entries(&parent)? {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.len() == width && name.bytes().all(|b| b.is_ascii_digit()) {
+                        if !entry
+                            .file_type()
+                            .map_err(|_| "Could not inspect session directory")?
+                            .is_dir()
+                        {
+                            return Err("Unsafe dated session directory".into());
+                        }
+                        children.push(entry.path());
+                    }
+                }
+            }
+            parents = children;
+        }
+        let mut files = BTreeMap::<String, PathBuf>::new();
+        for day in parents {
+            for entry in entries(&day)? {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let stem = name.strip_suffix(".json").unwrap_or(&name);
+                let Some((time, id)) = stem.split_once('_') else {
+                    continue;
+                };
+                if time.len() != 12 || !time.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(key) = ConversationId::parse(id) else {
+                    continue;
+                };
+                if key.to_string() != id || self.archived_path(&key).exists() {
+                    continue;
+                }
+                let path = entry.path();
+                let ty = entry
+                    .file_type()
+                    .map_err(|_| "Could not inspect session file")?;
+                let json = name.ends_with(".json");
+                if (json && !ty.is_file()) || (!json && !ty.is_dir()) {
+                    return Err("Unsafe dated session file".into());
+                }
+                if let Some(other) = files.get(id) {
+                    if other.with_extension("json") != path.with_extension("json") {
+                        return Err("Duplicate dated session identity".into());
+                    }
+                    if !json {
+                        continue;
+                    }
+                }
+                files.insert(id.to_owned(), path);
+            }
+        }
+        files
+            .into_iter()
+            .map(|(id, path)| Ok((ConversationId::parse(&id)?, path)))
+            .collect()
+    }
+
+    pub(super) fn read_path(
+        &self,
+        path: &Path,
+        id: &ConversationId,
+    ) -> Result<SessionDocument, String> {
+        let file = path.with_extension("json");
+        let legacy = file.with_extension("");
+        let mut document: SessionDocument = if path.is_file() {
+            io::read(path, self.config.max_session_bytes)?
+        } else {
+            let _lease = super::legacy::lease(&self.directory(), &legacy)?
+                .ok_or("Missing legacy session lease")?;
+            let meta: SessionMetadata =
+                io::read(&legacy.join("session.json"), self.config.max_event_bytes)?;
+            super::legacy::read(&legacy, &self.config, id, meta.first_sent_at)?
+        };
+        let first = document.metadata.first_sent_at;
+        if self.directory().join(relative_path(first, id)) != file {
+            return Err("Session filename does not match its metadata".into());
+        }
+        document.metadata = writer::validate(&document, &self.config, id, first)?;
+        Ok(document)
+    }
+
+    pub(super) fn archived_path(&self, id: &ConversationId) -> PathBuf {
+        self.root.join("trash").join(format!("{id}.session"))
+    }
+
+    pub fn archive(&self, id: &ConversationId) -> Result<Option<ArchivedSession>, String> {
+        let root = io::directory(&self.root, Path::new(&self.config.directory))?;
+        let lease = lease(&root, &id.to_string())?;
+        let Some(original) = self.find(id)? else {
+            return Ok(None);
+        };
+        let legacy = original.with_extension("");
+        let _legacy_lease = super::legacy::lease(&root, &legacy)?;
+        let trash = io::directory(&self.root, Path::new("trash"))?;
+        let archived = self.archived_path(id);
+        let mut moves = super::legacy::archive_paths(&self.root, &trash, id)?;
+        if original != legacy && legacy.exists() {
+            moves.push((legacy, trash.join(format!("{id}.legacy-session"))));
+        }
+        // Move the authoritative session last. If the process exits earlier,
+        // the complete imported session still supplies all conversation data.
+        moves.push((original, archived.clone()));
+        move_all(&moves)?;
+        Ok(Some(ArchivedSession {
+            moves,
+            archived,
+            _lease: lease,
+        }))
     }
 }
 
 pub struct ArchivedSession {
-    store: SessionStore,
-    id: ConversationId,
-    first: DateTime<FixedOffset>,
-    drafts: Vec<String>,
-    original: PathBuf,
+    moves: Vec<(PathBuf, PathBuf)>,
     archived: PathBuf,
-    _lease: std::fs::File,
+    _lease: File,
 }
 impl ArchivedSession {
+    pub fn path(&self) -> &Path {
+        &self.archived
+    }
     pub fn restore(self) -> Result<(), String> {
-        let root = io::directory(&self.store.root, Path::new(&self.store.config.directory))?;
-        let _lock = index_lock(&root)?;
-        let path = root.join("index.json");
-        let mut index: Index = io::read(&path, self.store.config.max_index_bytes)?;
-        if index.version != 1
-            || self.original.exists()
-            || index.sessions.contains_key(&self.id.to_string())
-        {
-            return Err("Session archive cannot replace an existing session".into());
-        }
-        std::fs::rename(&self.archived, &self.original)
-            .map_err(|_| "Could not restore archived session")?;
-        index.sessions.insert(self.id.to_string(), self.first);
-        for key in &self.drafts {
-            index.drafts.insert(key.clone(), self.id.to_string());
-        }
-        if let Err(error) = self.store.publish_index(&path, &index) {
-            let _ = std::fs::rename(&self.original, &self.archived);
-            return Err(error);
-        }
-        Ok(())
-    }
-}
-impl SessionStore {
-    pub fn archive(&self, id: &ConversationId) -> Result<Option<ArchivedSession>, String> {
-        let root = self.root.join(&self.config.directory);
-        if !root.join("index.json").exists() {
-            return Ok(None);
-        }
-        let root = io::directory(&self.root, Path::new(&self.config.directory))?;
-        let _index_lock = index_lock(&root)?;
-        let path = root.join("index.json");
-        let mut index: Index = io::read(&path, self.config.max_index_bytes)?;
-        if index.version != 1 {
-            return Err("Unsupported session index version".into());
-        }
-        let Some(first) = index.sessions.get(&id.to_string()).copied() else {
-            return Ok(None);
-        };
-        let _lease = session_lease(&root, id)?;
-        let file = root.join(relative_path(first, id));
-        io::directory(
-            &root,
-            relative_path(first, id)
-                .parent()
-                .ok_or("Missing session directory")?,
-        )?;
-        let original = match std::fs::symlink_metadata(&file) {
-            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => file.clone(),
-            Ok(_) => return Err("Unsafe session JSON file".into()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => file.with_extension(""),
-            Err(_) => return Err("Could not inspect session JSON".into()),
-        };
-        let legacy_lease = super::legacy::lease(&root, &file.with_extension(""))?;
-        if original == file && legacy_lease.is_some() {
-            return Err(
-                "Session conversion cleanup is pending; open the session before archiving".into(),
-            );
-        }
-        if original.is_dir() && legacy_lease.is_none() {
-            return Err("Missing legacy session lease".into());
-        }
-        let trash = io::directory(&self.root, Path::new("trash"))?;
-        let archived = trash.join(format!("{id}.session"));
-        if archived.exists() {
-            return Err("Session archive already exists".into());
-        }
-        let drafts = index
-            .drafts
-            .iter()
-            .filter(|(_, value)| **value == id.to_string())
-            .map(|(key, _)| key.clone())
+        let reverse = self
+            .moves
+            .into_iter()
+            .rev()
+            .map(|(a, b)| (b, a))
             .collect::<Vec<_>>();
-        std::fs::rename(&original, &archived).map_err(|_| "Could not archive session")?;
-        drop(legacy_lease);
-        index.sessions.remove(&id.to_string());
-        for key in &drafts {
-            index.drafts.remove(key);
-        }
-        if let Err(error) = self.publish_index(&path, &index) {
-            let _ = std::fs::rename(&archived, &original);
-            return Err(error);
-        }
-        Ok(Some(ArchivedSession {
-            store: self.clone(),
-            id: id.clone(),
-            first,
-            drafts,
-            original,
-            archived,
-            _lease,
-        }))
+        move_all(&reverse)
     }
-}
-fn index_lock(root: &Path) -> Result<std::fs::File, String> {
-    let lock = io::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.join("index.lock"))
-        .map_err(|_| "Could not open session index lock")?;
-    lock.lock_exclusive()
-        .map_err(|_| "Could not lock session index")?;
-    Ok(lock)
 }
 
+fn move_all(moves: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    for (_, to) in moves {
+        match fs::symlink_metadata(to) {
+            Ok(_) => return Err("Session archive cannot replace existing files".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("Could not inspect session archive destination".into()),
+        }
+    }
+    for (position, (from, to)) in moves.iter().enumerate() {
+        if let Err(error) = fs::rename(from, to) {
+            let mut rollback_failed = false;
+            for (from, to) in moves[..position].iter().rev() {
+                rollback_failed |= fs::rename(to, from).is_err();
+            }
+            return Err(if rollback_failed {
+                format!("Session archive failed, with an incomplete rollback: {error}")
+            } else {
+                format!("Could not move session archive: {error}")
+            });
+        }
+    }
+    Ok(())
+}
+
+fn entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
+    fs::read_dir(path)
+        .and_then(|entries| entries.collect())
+        .map_err(|_| "Could not list dated sessions".into())
+}
 fn relative_path(first: DateTime<FixedOffset>, id: &ConversationId) -> PathBuf {
     PathBuf::from(first.format("%Y/%m/%d").to_string())
         .join(format!("{}_{id}.json", first.format("%H%M%S%6f")))
 }
-
-pub(super) fn session_lease(root: &Path, id: &ConversationId) -> Result<std::fs::File, String> {
+fn lease(root: &Path, key: &str) -> Result<File, String> {
     let locks = io::directory(root, Path::new(".locks"))?;
     let lease = io::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(locks.join(format!("{id}.lock")))
+        .open(locks.join(format!("{key}.lock")))
         .map_err(|_| "Could not open session lease")?;
     lease
         .try_lock_exclusive()

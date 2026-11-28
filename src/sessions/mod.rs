@@ -1,8 +1,9 @@
-//! Durable session traces are independent from committed conversation history.
+//! Dated session documents own chat metadata and the ordered journal.
 pub(crate) mod context;
 mod events;
 mod io;
 mod legacy;
+mod projection;
 mod store;
 pub(crate) mod trace;
 mod writer;
@@ -24,6 +25,10 @@ pub struct ContextCursor {
 pub struct SessionMetadata {
     pub version: u32,
     pub id: ConversationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<crate::conversations::ConversationMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_hash: Option<String>,
     pub first_sent_at: DateTime<FixedOffset>,
     pub last_sequence: u64,
     pub active_turn: Option<String>,

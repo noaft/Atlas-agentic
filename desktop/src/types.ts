@@ -40,6 +40,7 @@ export interface Conversation {
 export interface TurnInput { id: string; content: string; createdAt: string }
 export interface QueuedInput { id: string; content: string }
 export interface ConversationAskResult {
+  failure?: string | null;
   additionalInputs?: TurnInput[];
   interrupted?: boolean;
   processWarning?: string | null;
