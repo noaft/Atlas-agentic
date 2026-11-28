@@ -37,6 +37,7 @@ pub enum AppResult {
     ConversationList,
     ConversationCompact {
         id: ConversationId,
+        depth: sessions::compaction::CompactionDepth,
     },
     ConversationShow {
         id: ConversationId,
@@ -102,9 +103,9 @@ fn parse_ask(mut args: impl Iterator<Item = String>) -> Result<AppResult, String
 }
 
 fn parse_conversation(mut args: impl Iterator<Item = String>) -> Result<AppResult, String> {
-    let command = args
-        .next()
-        .ok_or_else(|| "conversation needs a command: list, show, rename, or delete".to_string())?;
+    let command = args.next().ok_or_else(|| {
+        "conversation needs a command: list, show, rename, delete, or compact".to_string()
+    })?;
     let result = match command.as_str() {
         "list" => AppResult::ConversationList,
         "show" | "rename" | "delete" | "compact" => {
@@ -113,7 +114,14 @@ fn parse_conversation(mut args: impl Iterator<Item = String>) -> Result<AppResul
                 .ok_or_else(|| format!("conversation {command} needs an ID"))?;
             let id = ConversationId::parse(&value)?;
             match command.as_str() {
-                "compact" => AppResult::ConversationCompact { id },
+                "compact" => {
+                    let depth = match args.next().as_deref() {
+                        None => sessions::compaction::CompactionDepth::Normal,
+                        Some("--deep") => sessions::compaction::CompactionDepth::Deep,
+                        Some(_) => return Err("conversation compact accepts only --deep".into()),
+                    };
+                    AppResult::ConversationCompact { id, depth }
+                }
                 "show" => AppResult::ConversationShow { id },
                 "delete" => AppResult::ConversationDelete { id },
                 _ => {
@@ -145,6 +153,7 @@ pub fn render_help() -> String {
         "  atlas conversation show <id>",
         "  atlas conversation rename <id> <title>",
         "  atlas conversation delete <id>",
+        "  atlas conversation compact <id> [--deep]",
         "  atlas help",
         "",
         "Responses stream by default. --stream remains available as an alias.",

@@ -187,3 +187,23 @@ fn metadata_rendering_keeps_manual_titles_on_one_line() {
         "First line\r\nSecond line"
     );
 }
+
+#[test]
+fn compact_command_parses_depth_and_rejects_unrecognized_flags() {
+    use atlas_agentic::sessions::compaction::CompactionDepth;
+    assert_eq!(
+        handle_command(["conversation", "compact", ID]).unwrap(),
+        AppResult::ConversationCompact {
+            id: ConversationId::parse(ID).unwrap(),
+            depth: CompactionDepth::Normal
+        }
+    );
+    assert_eq!(
+        handle_command(["conversation", "compact", ID, "--deep"]).unwrap(),
+        AppResult::ConversationCompact {
+            id: ConversationId::parse(ID).unwrap(),
+            depth: CompactionDepth::Deep
+        }
+    );
+    assert!(handle_command(["conversation", "compact", ID, "--other"]).is_err());
+}

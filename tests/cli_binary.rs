@@ -1027,7 +1027,7 @@ fn cli_resolves_provider_and_model_fallback_from_the_agent_before_starting_runti
 }
 
 #[test]
-fn legacy_compact_command_reports_disabled_before_provider_setup() {
+fn compact_command_requires_an_existing_saved_conversation_before_provider_setup() {
     let fixture = CliFixture::new();
     let output = fixture
         .command()
@@ -1040,7 +1040,7 @@ fn legacy_compact_command_reports_disabled_before_provider_setup() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("compaction is disabled"), "{stderr}");
+    assert!(stderr.to_lowercase().contains("not found"), "{stderr}");
     assert!(!stderr.contains("API_KEY"));
 }
 
@@ -1072,4 +1072,49 @@ fn continuation_executes_tools_in_saved_workspace_instead_of_cli_cwd() {
         )),
         "{stdout}"
     );
+}
+
+#[test]
+fn compact_dispatches_saved_legacy_chat_using_cli_workspace_fallback() {
+    use atlas_agentic::settings::providers::{
+        source_for, ProviderId, ProviderSettings, ScopedModelLimits,
+    };
+    let fixture = CliFixture::new();
+    fixture.install_agent();
+    let saved = fixture
+        .store()
+        .create_turn("legacy question", "legacy answer")
+        .unwrap();
+    assert!(saved.workspace_path.is_none());
+    let server = FakeDeepSeek::new();
+    let mut settings = AtlasSettings::default();
+    let mut profile = ProviderSettings::defaults(ProviderId::Deepseek);
+    profile.base_url = server.url.clone();
+    profile.api_key = Some("fake_key_for_test".into());
+    profile.model = Some("deepseek-flash".into());
+    profile.model_limits.insert(
+        "deepseek-flash".into(),
+        ScopedModelLimits {
+            source_id: source_for(ProviderId::Deepseek, &server.url)
+                .unwrap()
+                .source_id,
+            limits: atlas_agentic::models::ModelLimits {
+                context_window: 1_000_000,
+                max_output_tokens: 4096,
+            },
+        },
+    );
+    settings.providers.insert("deepseek".into(), profile);
+    fixture.settings_store().save(&settings).unwrap();
+    let output = fixture
+        .ask_command(&server)
+        .args(["conversation", "compact", &saved.id.to_string()])
+        .output()
+        .unwrap();
+    let stdout = successful_stdout(output);
+    assert!(
+        stdout.contains("target") || stdout.contains("compact"),
+        "{stdout}"
+    );
+    assert_eq!(fixture.store().load(&saved.id).unwrap().messages.len(), 2);
 }

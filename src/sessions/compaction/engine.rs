@@ -1,0 +1,930 @@
+use super::{
+    checkpoint::{Checkpoint, Node, StructuredSummary},
+    items, CompactionDepth, EventCompactionPolicy, Frontier, Item,
+};
+use crate::{
+    agents::{Agent, AgentRequest},
+    conversations::{CompactionProgress, ConversationMessage},
+    models::{ModelUsage, RetryPolicy, SummaryRequest},
+    runtime::context::ContextPreparationRequest,
+    sessions::SessionJournal,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Operation<'a> {
+    pub journal: &'a SessionJournal,
+    pub agent: &'a dyn Agent,
+    pub request: ContextPreparationRequest<'a>,
+    pub turn: Option<&'a str>,
+    pub native_envelope: bool,
+    pub depth: CompactionDepth,
+    pub policy: &'a EventCompactionPolicy,
+    pub retry: &'a RetryPolicy,
+    pub interrupted: &'a dyn Fn() -> bool,
+    pub progress: &'a mut dyn FnMut(CompactionProgress),
+}
+#[derive(Default)]
+pub(crate) struct TurnCompactionState {
+    cache: super::cache::SourceCache,
+    failed: Option<String>,
+    count_retry: Option<CountRetry>,
+    pending: Option<(Checkpoint, Value, String, String)>,
+}
+// A count can fail before admission. Keep this phase inside the planner so
+// its retry still applies checkpoint recovery, safety margins and auto policy.
+struct CountRetry {
+    key: String,
+    phase: CountPhase,
+}
+enum CountPhase {
+    Initial,
+    Fallback { hard: u64, reason: String },
+}
+
+impl TurnCompactionState {
+    pub(crate) fn accept(&mut self, journal: &SessionJournal, turn: &str) -> Result<(), String> {
+        if let Some((cp, finish, _, owner)) = self.pending.take() {
+            // Before first acceptance both appends remain staged. response_accepted
+            // then publishes the checkpoint, completed operation and chat together.
+            let seq = journal.metadata()?.last_sequence;
+            journal
+                .record_if_current(
+                    seq,
+                    &owner,
+                    turn,
+                    "compaction_checkpoint",
+                    serde_json::to_value(cp).map_err(|_| "Invalid staged checkpoint")?,
+                )?
+                .ok_or("Session changed before staged acceptance")?;
+            journal.record(turn, "compaction_finished", finish)?;
+        }
+        Ok(())
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Selection {
+    pub history: Vec<ConversationMessage>,
+    pub history_ids: Vec<String>,
+    pub input: String,
+    pub manifest: Vec<Value>,
+    pub frontier: Frontier,
+    pub tokens: Option<u64>,
+    pub max_output: Option<u64>,
+    pub estimated: bool,
+    pub message: String,
+}
+impl Operation<'_> {
+    fn selection(
+        &self,
+        src: &[Item],
+        frontier: Frontier,
+        output: Option<u64>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Selection, String> {
+        let (history, history_ids) = frontier.render(src, self.turn);
+        let (input, mut manifest) = if self.native_envelope {
+            super::live::render(self.request.input, self.turn, src, &frontier)?
+        } else {
+            (self.request.input.to_owned(), vec![])
+        };
+        if self.turn.is_some() {
+            let raw: HashSet<_> = history_ids.iter().collect();
+            for i in src.iter().filter(|i| {
+                raw.contains(&i.id)
+                    && matches!(
+                        i.kind.as_str(),
+                        "context_evidence" | "tool_call" | "tool_result"
+                    )
+            }) {
+                if let Some(hash) = &i.expected_hash {
+                    manifest.push(json!({"itemId":i.id,"sha256":hash,"mode":"historical","eventSequence":i.sequence,"field":i.part}));
+                }
+            }
+        }
+        let mut selected = Selection {
+            history,
+            history_ids,
+            input,
+            manifest,
+            frontier,
+            tokens: None,
+            max_output: output,
+            estimated: false,
+            message: String::new(),
+        };
+        let estimate = self.agent.estimate_request_with_control(
+            &AgentRequest {
+                input: &selected.input,
+                history: &selected.history,
+                memory_blocks: &[],
+                tools: self.request.tools,
+                activity_context: None,
+                images: self.request.images,
+                max_output_tokens: output,
+            },
+            interrupted,
+        )?;
+        selected.tokens = estimate.map(|e| e.tokens);
+        selected.estimated = estimate.is_some_and(|e| e.estimated);
+        Ok(selected)
+    }
+    // Only failed counts need a key. Include the native envelope provenance,
+    // caller's catalogue and actual image bytes without retaining extra images.
+    fn count_key(&self, authority: &str) -> String {
+        super::digest(&(
+            authority,
+            self.turn,
+            self.native_envelope,
+            self.request.input,
+            self.request
+                .tools
+                .iter()
+                .map(|t| (&t.name, &t.description, &t.input_schema))
+                .collect::<Vec<_>>(),
+            self.request
+                .images
+                .iter()
+                .map(|i| {
+                    (
+                        &i.mime_type,
+                        i.width,
+                        i.height,
+                        i.detail,
+                        super::bytes_digest(&i.bytes),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.agent.model_name(),
+            self.depth,
+            self.policy,
+        ))
+    }
+    fn count_for_admission(
+        &self,
+        cache: &super::cache::SourceCache,
+        frontier: Frontier,
+        output: Option<u64>,
+        retry: &mut Option<CountRetry>,
+        phase: CountPhase,
+        authority: &str,
+    ) -> Result<Selection, String> {
+        self.selection(&cache.items, frontier, output, self.interrupted)
+            .inspect_err(|error| {
+                if self.turn.is_some() && self.agent.is_retryable_error(error) {
+                    *retry = Some(CountRetry {
+                        key: self.count_key(authority),
+                        phase,
+                    });
+                }
+            })
+    }
+    fn summarize(
+        &self,
+        src: &[Item],
+        children: &[&Node],
+        max: u64,
+        input_budget: u64,
+        usage: &mut Vec<Option<ModelUsage>>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Node, String> {
+        let sources = if children.is_empty() {
+            src.iter().map(|i|json!({"itemId":i.id,"message":i.message,"fact":i.fact,"observationProvenance":i.provenance})).collect()
+        } else {
+            children.iter().map(|n|json!({"childId":n.id,"summary":n.summary,"sourceItemIds":n.source_item_ids})).collect::<Vec<_>>()
+        };
+        let content=json!({"sources":sources,"requiredFactIds":src.iter().filter_map(|i|i.fact.as_ref()).collect::<Vec<_>>()}).to_string();
+        let request = SummaryRequest {
+            system_prompt: include_str!("../../../config/event-summary-prompt.md"),
+            content: &content,
+            max_output_tokens: max,
+        };
+        let count = self
+            .agent
+            .estimate_summary_with_control(&request, stop)?
+            .ok_or("Summary token accounting unavailable")?;
+        if count.tokens >= input_budget {
+            return Err("Summary source exceeds model capacity".into());
+        }
+        for attempt in 0..=self.retry.max_retries.min(self.policy.max_retries_per_job) {
+            if stop() {
+                return Err("Compaction interrupted or deadline reached".into());
+            }
+            match self.agent.summarize_with_control(&request, stop) {
+                Ok(reply) => {
+                    let output_tokens = reply.usage.as_ref().map(|u| u.output_tokens);
+                    usage.push(reply.usage);
+                    if stop() {
+                        return Err("Compaction interrupted or deadline reached".into());
+                    }
+                    if reply.finish_reason != "stop" {
+                        return Err("Summary generation did not finish completely".into());
+                    }
+                    if output_tokens.is_some_and(|n| n > max) {
+                        return Err("Summary exceeds output allowance".into());
+                    }
+                    let mut raw: Value = serde_json::from_str(&reply.content)
+                        .map_err(|_| "Invalid structured summary JSON")?;
+                    SessionJournal::sanitize_derived(&mut raw);
+                    let summary: StructuredSummary = serde_json::from_value(raw)
+                        .map_err(|_| "Invalid structured summary schema")?;
+                    return Node::new(src, children, summary);
+                }
+                Err(e)
+                    if self.agent.is_retryable_error(&e)
+                        && attempt
+                            < self.retry.max_retries.min(self.policy.max_retries_per_job) =>
+                {
+                    usage.push(None);
+                    self.retry.wait(attempt + 1, stop)?;
+                }
+                Err(e) => {
+                    usage.push(None);
+                    return Err(e);
+                }
+            }
+        }
+        Err("Summary retry budget exhausted".into())
+    }
+}
+fn job<'a>(
+    src: &'a [Item],
+    roots: &'a [Node],
+    active: Option<&str>,
+    max_bytes: usize,
+    skipped: &HashSet<String>,
+) -> Option<(&'a [Item], Vec<&'a Node>)> {
+    let indices: std::collections::HashMap<_, _> =
+        src.iter().enumerate().map(|(i, s)| (&s.id, i)).collect();
+    let positions = |n: &Node| {
+        n.source_item_ids
+            .first()
+            .and_then(|id| indices.get(id))
+            .copied()
+    };
+    for three in roots.windows(3) {
+        let (Some(a), Some(b), Some(c)) = (
+            positions(&three[0]),
+            positions(&three[1]),
+            positions(&three[2]),
+        ) else {
+            continue;
+        };
+        if !skipped.contains(&three[0].id)
+            && three.iter().all(|n| n.level == three[0].level)
+            && a + three[0].source_item_ids.len() == b
+            && b + three[1].source_item_ids.len() == c
+        {
+            let span = &src[a..c + three[2].source_item_ids.len()];
+            if !span.iter().any(|i| i.pinned)
+                && span.iter().all(|i| {
+                    (Some(i.turn.as_str()) == active) == (Some(span[0].turn.as_str()) == active)
+                })
+            {
+                return Some((span, three.iter().collect()));
+            }
+        }
+    }
+    let covered: HashSet<_> = roots
+        .iter()
+        .flat_map(|n| n.source_item_ids.iter())
+        .collect();
+    let eligible = |i: &Item| {
+        !i.pinned
+            && !skipped.contains(&i.id)
+            && !covered.contains(&i.id)
+            && (Some(i.turn.as_str()) != active
+                || matches!(
+                    i.kind.as_str(),
+                    "context_evidence" | "tool_call" | "tool_result"
+                ))
+    };
+    let mut best = None;
+    let mut largest = 0;
+    let mut start = 0;
+    while start < src.len() {
+        let i = &src[start];
+        if !eligible(i) {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        let mut bytes = 0;
+        while let Some(j) = src.get(end) {
+            if !eligible(j) || i.turn != j.turn {
+                break;
+            }
+            let size = j.message.content.len();
+            if end > start && bytes + size > max_bytes && j.work != src[end - 1].work {
+                break;
+            }
+            bytes += size;
+            end += 1;
+        }
+        let span = &src[start..end];
+        // Similar-sized spans retain chronology so successive triples stay adjacent.
+        let rank = bytes.checked_ilog2().map_or(0, |n| n + 1);
+        if rank > largest
+            && (Some(i.turn.as_str()) != active
+                || span.iter().any(|i| i.kind == "context_evidence"))
+        {
+            best = Some((span, vec![]));
+            largest = rank;
+        }
+        start = end;
+    }
+    best
+}
+
+pub(crate) fn operate(
+    op: &mut Operation<'_>,
+    state: &mut TurnCompactionState,
+) -> Result<Selection, String> {
+    let p = op.policy;
+    p.validate()?;
+    if (op.interrupted)() {
+        return Err("Compaction interrupted".into());
+    }
+    let authority = op.journal.metadata()?.authority_fingerprint();
+    if let Some(retry) = &state.count_retry {
+        // A native steering admission starts a fresh epoch even if its literal
+        // input happens to equal the previous one. Worker events alone do not.
+        let new_epoch = retry.key != op.count_key(&authority)
+            || op.journal.with_events(|events| {
+                Ok(events
+                    .get(state.cache.events.len()..)
+                    .ok_or("Session prefix changed")?
+                    .iter()
+                    .any(|e| e.kind == "user_input_accepted"))
+            })?;
+        if new_epoch {
+            state.count_retry = None;
+        }
+    }
+    if !matches!(
+        state.count_retry.as_ref().map(|r| &r.phase),
+        Some(CountPhase::Initial)
+    ) {
+        state.cache.refresh(op.journal, op.turn, p)?;
+    }
+    let readback = op
+        .request
+        .tools
+        .iter()
+        .any(|t| t.name == "read_session_events");
+    if !readback {
+        for item in &mut state.cache.items {
+            item.pinned |= item
+                .selection
+                .as_ref()
+                .is_some_and(|s| s["truncated"] == true);
+        }
+    }
+    let events = &state.cache.events;
+    let src = state.cache.items.as_slice();
+    let base = state.cache.frontier.clone();
+    let limits = op.agent.model_limits()?;
+    if let Some(l) = limits {
+        l.validate()?
+    }
+    let (independent_input, independent_output) = op.agent.independent_token_limits()?;
+    let combined = limits.map(|l| l.context_window);
+    let output = limits
+        .map(|l| l.max_output_tokens)
+        .into_iter()
+        .chain(independent_output)
+        .min();
+    let reserve = output.map(|max| {
+        op.agent
+            .memory_policy()
+            .cloned()
+            .unwrap_or_default()
+            .output_reserve_tokens
+            .min(max)
+    });
+    let manual = op.turn.is_none();
+    let input_limit = combined
+        .map(|c| c.saturating_sub(reserve.unwrap_or_default()))
+        .into_iter()
+        .chain(independent_input)
+        .min();
+    let hard_limit = input_limit.map(|b| {
+        b.saturating_sub(p.safety_margin_tokens)
+            .saturating_sub(if manual {
+                p.next_input_reserve_tokens
+            } else {
+                0
+            })
+    });
+    if let Some(CountRetry {
+        phase: CountPhase::Fallback { hard, reason },
+        ..
+    }) = state.count_retry.take()
+    {
+        // A failed automatic operation may use its prior frontier only after
+        // a positive, current fit. Never re-enter the unknown-capacity fast path.
+        let hard = hard_limit.map_or(0, |limit| limit.min(hard));
+        return checked_fallback(op, state, hard, reserve, reason, &authority);
+    }
+    if let Some((cp, finish, signature, owner)) = state.pending.take() {
+        if owner != authority {
+            return Err("Native session authority changed during compaction".into());
+        }
+        let mut frontier = base.clone();
+        let prefix = crate::sessions::projection::source_items(
+            &events[..cp.source_high_watermark as usize],
+        )?;
+        if !events
+            .iter()
+            .skip(cp.source_high_watermark as usize)
+            .any(|e| e.kind == "user_input_accepted")
+            && frontier.apply(&cp, &prefix, false).is_ok()
+        {
+            let next = match op.count_for_admission(
+                &state.cache,
+                frontier,
+                reserve,
+                &mut state.count_retry,
+                CountPhase::Initial,
+                &authority,
+            ) {
+                Ok(next) => next,
+                Err(error) => {
+                    state.pending = Some((cp, finish, signature, owner));
+                    return Err(error);
+                }
+            };
+            if next
+                .tokens
+                .zip(hard_limit)
+                .is_some_and(|(n, hard)| n < hard)
+            {
+                state.pending = Some((cp, finish, signature, owner));
+                return Ok(next);
+            }
+        }
+        let mut cancelled = finish;
+        cancelled["status"] = json!("superseded");
+        op.journal.record(
+            op.turn.ok_or("Missing staged owner")?,
+            "compaction_finished",
+            cancelled,
+        )?;
+        state.failed = Some(signature);
+    }
+    let mut initial = op.count_for_admission(
+        &state.cache,
+        base.clone(),
+        reserve,
+        &mut state.count_retry,
+        CountPhase::Initial,
+        &authority,
+    )?;
+    initial.message = base.view.warnings.join("; ");
+    let Some(((budget, hard), count)) = input_limit.zip(hard_limit).zip(initial.tokens) else {
+        if !base.view.warnings.is_empty() {
+            return Err("Invalid checkpoint: cannot verify fallback context budget".into());
+        }
+        if manual {
+            return Err("Model capacity unknown or token accounting unavailable; configure limits before compacting".into());
+        }
+        return Ok(initial);
+    };
+    let target = hard.saturating_mul(p.target_percent) / 100;
+    let pressure = count >= hard.saturating_mul(p.trigger_percent) / 100;
+    let signature = if !manual && p.auto_enabled && pressure {
+        super::digest(&(
+            src.iter()
+                .filter(|i| !i.pinned)
+                .map(Item::fingerprint)
+                .collect::<Vec<_>>(),
+            &base.view.checkpoint_id,
+            op.agent.model_name(),
+            hard,
+            p.target_percent,
+        ))
+    } else {
+        String::new()
+    };
+    let run = if manual {
+        op.depth == CompactionDepth::Deep || count > target
+    } else {
+        p.auto_enabled && pressure && state.failed.as_ref() != Some(&signature)
+    };
+    if !run {
+        if count >= hard {
+            return Err(
+                "Request exceeds model context; reduce protected input or choose a larger model"
+                    .into(),
+            );
+        }
+        if initial.message.is_empty() {
+            initial.message = if manual {
+                "Context is already below target"
+            } else {
+                "Context checked before inference"
+            }
+            .into()
+        }
+        return Ok(initial);
+    }
+    if job(src, &base.view.roots, op.turn, usize::MAX, &HashSet::new()).is_none() {
+        if count >= hard {
+            return Err("Request exceeds model context; protected input and pending work cannot be compacted".into());
+        }
+        initial.message = "No eligible evidence; protected context retained".into();
+        return Ok(initial);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let owner = op.turn.unwrap_or(&id);
+    let trigger = if manual { "manual" } else { "automatic" };
+    let _maintenance_trace =
+        manual.then(|| crate::diagnostics::session_trace(&op.journal.id().to_string(), &id));
+    let high = events.last().map_or(0, |e| e.sequence);
+    let mut cp = base.checkpoint(src, vec![], high, &id, trigger, count);
+    cp.policy = p.clone();
+    op.journal.record(
+        owner,
+        "compaction_started",
+        json!({"operationId":id,"trigger":trigger,"inputBefore":count}),
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(p.operation_deadline_seconds);
+    let stop = || (op.interrupted)() || Instant::now() >= deadline;
+    let mut usage = vec![];
+    let result = (|| {
+        let mut current = base.clone();
+        let mut after = count;
+        let mut skipped = HashSet::new();
+        for k in 0..p.max_summary_jobs {
+            if stop() {
+                return Err("Compaction interrupted or deadline reached".into());
+            }
+            let Some((span, children)) = job(
+                src,
+                &current.view.roots,
+                op.turn,
+                budget as usize / 2,
+                &skipped,
+            ) else {
+                break;
+            };
+            (op.progress)(CompactionProgress {
+                completed_blocks: k,
+                total_blocks: p.max_summary_jobs,
+            });
+            let max = (if children.is_empty() {
+                p.leaf_output_tokens
+            } else {
+                p.merge_output_tokens
+            })
+            .min(output.ok_or("Summary output capacity unknown")?);
+            let node = op.summarize(
+                span,
+                &children,
+                max,
+                combined
+                    .map(|c| c.saturating_sub(max))
+                    .into_iter()
+                    .chain(independent_input)
+                    .min()
+                    .ok_or("Summary input capacity unknown")?,
+                &mut usage,
+                &stop,
+            )?;
+            let mut trial = current.clone();
+            trial.view.roots.retain(|n| !node.children.contains(&n.id));
+            trial.view.roots.push(node.clone());
+            trial.view.roots.sort_by_key(|n| {
+                src.iter()
+                    .position(|i| n.source_item_ids.first() == Some(&i.id))
+            });
+            let next = op
+                .selection(src, trial.clone(), reserve, &stop)?
+                .tokens
+                .ok_or("Lost token accounting during compaction")?;
+            if next >= after {
+                if let Some(first) = node.children.first() {
+                    skipped.insert(first.clone());
+                } else {
+                    skipped.extend(node.source_item_ids);
+                }
+                continue;
+            }
+            current = trial;
+            cp.node_digests.push(super::digest(&node));
+            cp.new_nodes.push(node);
+            cp.root_node_ids = current.view.roots.iter().map(|n| n.id.clone()).collect();
+            after = next;
+            if after <= target && op.depth == CompactionDepth::Normal {
+                break;
+            }
+        }
+        if cp.new_nodes.is_empty() {
+            return Err("No candidate reduced the rendered request".into());
+        }
+        cp.input_after = after;
+        cp.target_reached = after <= target;
+        if after >= hard {
+            return Err(
+                "Request exceeds model context after compaction; protected input retained".into(),
+            );
+        }
+        publish(op, src, &base, &mut cp, (hard, reserve), &authority, &stop)
+    })();
+    let status = if result.is_ok() {
+        "succeeded"
+    } else if stop() {
+        "interrupted"
+    } else {
+        "failed"
+    };
+    let finish = json!({"operationId":id,"trigger":trigger,"status":status,"usage":usage,"inputBefore":count,"inputAfter":result.as_ref().ok().and_then(|r|r.tokens),"reason":if result.is_err(){Some("Compaction did not publish a checkpoint")}else{None}});
+    crate::diagnostics::event(
+        "INFO",
+        "compaction.operation",
+        json!({"sessionId":op.journal.id(),"operationId":id,"status":status,"usage":usage,"model":op.agent.model_name()}),
+    );
+    if result.is_ok() && !manual && !op.journal.is_persistent() {
+        state.pending = Some((cp, finish, signature.clone(), authority.clone()));
+    } else {
+        op.journal.record(owner, "compaction_finished", finish)?;
+    }
+    match result {
+        Err(e) if !manual && !(op.interrupted)() => {
+            state.failed = Some(signature);
+            if op.journal.metadata()?.authority_fingerprint() != authority {
+                return Err("Native session authority changed during compaction".into());
+            }
+            state.cache.refresh(op.journal, op.turn, p)?;
+            checked_fallback(op, state, hard, reserve, e, &authority)
+        }
+        other => other,
+    }
+}
+fn checked_fallback(
+    op: &Operation<'_>,
+    state: &mut TurnCompactionState,
+    hard: u64,
+    reserve: Option<u64>,
+    reason: String,
+    authority: &str,
+) -> Result<Selection, String> {
+    let mut fallback = op.count_for_admission(
+        &state.cache,
+        state.cache.frontier.clone(),
+        reserve,
+        &mut state.count_retry,
+        CountPhase::Fallback {
+            hard,
+            reason: reason.clone(),
+        },
+        authority,
+    )?;
+    if !fallback.tokens.is_some_and(|n| n < hard) {
+        return Err(format!(
+            "Request exceeds model context or fallback budget cannot be verified: {reason}"
+        ));
+    }
+    fallback.message = format!("Compaction failed: {reason}. Using freshly checked prior context");
+    Ok(fallback)
+}
+fn publish(
+    op: &Operation<'_>,
+    src: &[Item],
+    base: &Frontier,
+    cp: &mut Checkpoint,
+    budget: (u64, Option<u64>),
+    authority: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<Selection, String> {
+    let (hard, reserve) = budget;
+    let mut verified = base.clone();
+    verified.apply(cp, src, true)?;
+    // Tail records can arrive while counting. The compare-and-append below makes
+    // this check atomic without holding the writer lock during provider I/O.
+    for _ in 0..3 {
+        if stop() {
+            return Err("Compaction interrupted before publication".into());
+        }
+        let events = op.journal.snapshot_events()?;
+        let current = items(&events, op.turn, op.policy)?;
+        let prev = Frontier::load(&events, &current);
+        if prev.view.checkpoint_id != base.view.checkpoint_id {
+            return Err("Compaction predecessor changed".into());
+        }
+        for n in &verified.view.roots {
+            let start = current
+                .iter()
+                .position(|i| n.source_item_ids.first() == Some(&i.id))
+                .ok_or("Compaction sources changed")?;
+            let covered = current
+                .get(start..start + n.source_item_ids.len())
+                .ok_or("Compaction sources changed")?;
+            if !covered.iter().map(|i| &i.id).eq(&n.source_item_ids)
+                || covered.iter().any(|i| i.pinned)
+            {
+                return Err("Compaction source or pin changed".into());
+            }
+        }
+        let mut selection = op.selection(&current, verified.clone(), reserve, stop)?;
+        let after = selection
+            .tokens
+            .ok_or("Compaction token count unavailable")?;
+        if current.len() != src.len() {
+            cp.input_before = op
+                .selection(&current, base.clone(), reserve, stop)?
+                .tokens
+                .ok_or("Original context count unavailable after worker update")?;
+        }
+        cp.input_after = after;
+        cp.target_reached = after <= hard.saturating_mul(op.policy.target_percent) / 100;
+        selection.frontier.view.input_before = Some(cp.input_before);
+        selection.frontier.view.input_after = Some(after);
+        selection.frontier.view.target_reached = Some(cp.target_reached);
+        if after >= hard || after >= cp.input_before {
+            return Err("Compacted request no longer fits".into());
+        }
+        if stop() {
+            return Err("Compaction interrupted before publication".into());
+        }
+        let owner = op.turn.unwrap_or(&cp.operation_id);
+        if (op.turn.is_some() && !op.journal.is_persistent())
+            || op
+                .journal
+                .record_if_current(
+                    events.last().map_or(0, |e| e.sequence),
+                    authority,
+                    owner,
+                    "compaction_checkpoint",
+                    serde_json::to_value(&*cp).map_err(|_| "Could not serialize checkpoint")?,
+                )?
+                .is_some()
+        {
+            selection.message = format!(
+                "Compacted context from {} to {} input tokens",
+                cp.input_before, after
+            );
+            if !op
+                .request
+                .tools
+                .iter()
+                .any(|t| t.name == "read_session_events")
+            {
+                selection
+                    .message
+                    .push_str(". Evidence readback is unavailable to this agent");
+            }
+            return Ok(selection);
+        }
+    }
+    Err("Session changed repeatedly during compaction".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agents::{LocalAgent, LocalAgentDefinition},
+        models::{ModelLimits, ModelProvider, ModelRequest, SummaryResponse, TokenEstimate},
+        observability::ObservabilityConfig,
+        sessions::SessionStore,
+    };
+    use std::cell::Cell;
+    struct Appending {
+        journal: SessionJournal,
+        turn: String,
+        cancel: std::rc::Rc<Cell<bool>>,
+        stop: bool,
+        failure: Option<bool>,
+    }
+    impl ModelProvider for Appending {
+        fn complete(&self, _: &ModelRequest) -> Result<String, String> {
+            panic!("maintenance cannot execute chat")
+        }
+        fn model_limits(&self) -> Result<Option<ModelLimits>, String> {
+            Ok(Some(ModelLimits {
+                context_window: 20000,
+                max_output_tokens: 1000,
+            }))
+        }
+        fn estimate_request(&self, r: &ModelRequest) -> Result<Option<TokenEstimate>, String> {
+            Ok(Some(TokenEstimate {
+                tokens: (r.user_prompt.len()
+                    + r.system_prompt.len()
+                    + r.history.iter().map(|m| m.content.len()).sum::<usize>())
+                    as u64,
+                estimated: true,
+            }))
+        }
+        fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
+            self.journal.record(
+                &self.turn,
+                "child_run_started",
+                json!({"agentRunId":if self.failure==Some(true){"worker-after-snapshot".repeat(450)}else{"worker-after-snapshot".into()}}),
+            )?;
+            if self.failure.is_some() {
+                return Err("Summary failed after worker append".into());
+            }
+            if self.stop {
+                self.cancel.set(true)
+            }
+            let payload: Value = serde_json::from_str(r.content).unwrap();
+            let id = &payload["sources"][0]["itemId"];
+            Ok(SummaryResponse{content:json!({"intent":[{"text":"old work","sources":[id],"evidence":"reported"}],"constraints":[],"decisions":[],"actions":[],"verification":[],"unresolved":[],"remaining":[],"references":[id],"requiredFactIds":payload["requiredFactIds"]}).to_string(),finish_reason:"stop".into(),usage:None})
+        }
+    }
+    #[test]
+    fn concurrent_child_append_is_in_recounted_payload_and_stop_discards_candidate() {
+        for (stop, failure) in [
+            (false, None),
+            (true, None),
+            (false, Some(false)),
+            (false, Some(true)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let sessions =
+                SessionStore::new(dir.path(), ObservabilityConfig::load().unwrap().session)
+                    .unwrap();
+            let journal = sessions
+                .open(None, None, chrono::Utc::now().fixed_offset())
+                .unwrap();
+            for input in ["earlier input ".repeat(850), "tail1".into(), "tail2".into()] {
+                let turn = journal.start_turn(&input).unwrap();
+                journal
+                    .record(
+                        &turn,
+                        "assistant",
+                        json!({"content":"answer","status":"succeeded"}),
+                    )
+                    .unwrap();
+                journal.finish_turn(&turn, "succeeded").unwrap();
+            }
+            let turn = journal.start_turn("next question").unwrap();
+            let cancel = std::rc::Rc::new(Cell::new(false));
+            let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
+            let agent = LocalAgent::new(
+                def,
+                Box::new(Appending {
+                    journal: journal.clone(),
+                    turn: turn.clone(),
+                    cancel: cancel.clone(),
+                    stop,
+                    failure,
+                }),
+            );
+            let policy = EventCompactionPolicy {
+                auto_enabled: true,
+                trigger_percent: 50,
+                target_percent: 40,
+                ..Default::default()
+            };
+            let result = operate(
+                &mut Operation {
+                    journal: &journal,
+                    agent: &agent,
+                    request: ContextPreparationRequest {
+                        input: "next question",
+                        tools: &[],
+                        images: &[],
+                        latest_usage: None,
+                    },
+                    native_envelope: false,
+                    turn: Some(&turn),
+                    depth: CompactionDepth::Normal,
+                    policy: &policy,
+                    retry: &Default::default(),
+                    interrupted: &|| cancel.get(),
+                    progress: &mut |_| {},
+                },
+                &mut Default::default(),
+            );
+            let events = journal.snapshot_events().unwrap();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == "compaction_checkpoint")
+                    .count(),
+                usize::from(!stop && failure.is_none())
+            );
+            if stop || failure == Some(true) {
+                assert!(result.is_err())
+            } else {
+                let selected = result.unwrap();
+                assert!(selected
+                    .history
+                    .iter()
+                    .any(|m| m.content.contains("worker-after-snapshot")));
+                assert_eq!(
+                    selected
+                        .history
+                        .iter()
+                        .any(|m| m.content.contains("old work")),
+                    failure.is_none()
+                );
+            }
+        }
+    }
+}

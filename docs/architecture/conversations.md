@@ -32,8 +32,7 @@ another user request. Never replay completed actions to reconstruct context.
 
 ## Building model input
 
-At the start of a turn, project session events once into in-memory history,
-excluding the current turn. Preserve their chronological order, prior user
+At the start of a turn, index the journal in RAM. Append new records to the index at each inference boundary. Preserve their chronological order, prior user
 messages, accepted supplemental input, assistant answers and relevant tool
 requests/results. Include failed/stopped attempts, explicit errors and uncertain
 outcomes. Exclude superseded assistant text, progress previews, timing/usage
@@ -53,12 +52,38 @@ bytes remain in memory only. Session artifacts redact registered credentials;
 explicitly bounded evidence is labelled when truncated. User/assistant transcript
 text must fit configured event/session limits rather than be silently truncated.
 
-Compaction is disabled in active chat flows. There are no new memory checkpoints
-or summary requests. The built-in task catalog has no compact action; legacy
-compact endpoints return an actionable disabled error. Retain model preflight
-and configured capacity checks before every inference, including retries and
-control/tool continuations. An oversized protected history fails explicitly;
-never silently drop earlier turns to make it fit.
+A saved chat supports normal and deep event compaction. Normal counts the full
+idle request with its effective model and tool catalog and reserves space for a
+new input. A request below target finishes before any summary, lifecycle event
+or schema upgrade. Deep can form leaves and merge three adjacent same-level
+nodes under the same job, capacity and cancellation limits. Summarization uses
+the frozen model profile with an isolated structured prompt and no tools.
+
+Automatic compaction is opt-in via `[event_compaction]` in the agent definition.
+The defaults in `config/event-compaction.toml` trigger at 75% of the effective
+input budget and aim for 50%. Combined and independent input constraints are
+applied separately. Keep the last two sealed exchanges and the two most recent
+observed active work units. Busy, unobserved, denied, failed and uncertain work
+retains authoritative evidence. The number of logical summary jobs defaults
+to four with at most five additional transport attempts per job under a shared
+120-second deadline. An unavailable capacity or count disables automatic
+compaction and gives an actionable manual error.
+
+A transient failure during the initial token count retries the same source
+prefix. After counting succeeds the planner applies the session safety margin,
+checkpoint recovery checks and automatic compaction policy. Native steering
+starts a new selection. After failed automatic compaction, retrying the fallback
+count still requires a verified fit against the latest prior frontier and raw
+tail before inference.
+
+A checkpoint can replace earlier history and selected active-turn output.
+The provider receives the replacement at its logical position. The raw transcript
+and execution records remain available. Current input and pending wakeup controls
+remain in the live envelope. The planner rechecks the complete final request,
+including newer worker state. If a summary fails and the original request fits,
+chat can continue with a warning. An overflow stops before chat inference. Candidate ranking favors larger spans and keeps chronology within comparable sizes. A nonreducing proposal consumes one logical job and leaves previously useful candidate nodes staged.
+Further transport attempts reuse the staged candidate and failed eligible
+sources are suppressed for the turn until the selection changes.
 
 ## Progress, titles and failures
 

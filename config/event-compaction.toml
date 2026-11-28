@@ -1,0 +1,12 @@
+auto_enabled = false
+trigger_percent = 75
+target_percent = 50
+recent_exchanges = 2
+recent_work_units = 2
+leaf_output_tokens = 1536
+merge_output_tokens = 2048
+max_summary_jobs = 4
+max_retries_per_job = 5
+operation_deadline_seconds = 120
+next_input_reserve_tokens = 2048
+safety_margin_tokens = 0

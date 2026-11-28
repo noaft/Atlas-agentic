@@ -1435,17 +1435,34 @@ fn protocol_repairs_still_stop_when_context_preparation_fails() {
         ContextPreparationRequest, PreparedContext, RuntimeContext,
     };
     struct BudgetContext {
-        calls: usize,
+        calls: Cell<usize>,
+        projections: Cell<usize>,
     }
     impl RuntimeContext for BudgetContext {
+        fn preflight_frozen_with_control(
+            &self,
+            _: &dyn atlas_agentic::agents::Agent,
+            _: &ContextPreparationRequest<'_>,
+            prepared: PreparedContext,
+            _: &mut dyn FnMut(&ToolEvent),
+            _: &dyn Fn() -> bool,
+        ) -> Result<PreparedContext, String> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 3 {
+                Err("context budget exceeded".into())
+            } else {
+                Ok(prepared)
+            }
+        }
         fn prepare(
             &mut self,
             _: &dyn atlas_agentic::agents::Agent,
             _: ContextPreparationRequest<'_>,
             _: &mut dyn FnMut(&ToolEvent),
         ) -> Result<PreparedContext, String> {
-            self.calls += 1;
-            if self.calls == 3 {
+            self.projections.set(self.projections.get() + 1);
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == 3 {
                 return Err("context budget exceeded".into());
             }
             Ok(PreparedContext {
@@ -1463,7 +1480,10 @@ fn protocol_repairs_still_stop_when_context_preparation_fails() {
         }),
     ))]))
     .with_tools(ToolRegistry::new(vec![Box::new(PwdTool::new("."))]));
-    let mut context = BudgetContext { calls: 0 };
+    let mut context = BudgetContext {
+        calls: Cell::new(0),
+        projections: Cell::new(0),
+    };
     let result = runtime.ask_stream_with_managed_context(
         "original request",
         &mut context,
@@ -1475,7 +1495,8 @@ fn protocol_repairs_still_stop_when_context_preparation_fails() {
         },
     );
     assert_eq!(result.unwrap_err(), "context budget exceeded");
-    assert_eq!(context.calls, 3);
+    assert_eq!(context.calls.get(), 3);
+    assert_eq!(context.projections.get(), 1);
 }
 
 #[test]

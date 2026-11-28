@@ -156,3 +156,15 @@ teardown, and display-prefix forwarding. Frontend tests cover FIFO pause/resume,
 receipt races, navigation, delayed callbacks, stopped prefixes and matching
 local/reloaded history order. Tests use fake model responses and require no model
 credentials.
+
+
+## Logical inference snapshots
+
+A logical inference freezes its selected history, rendered continuation, tool
+catalog and output reserve. Transport retries reuse those bytes even when a child
+records new evidence concurrently. Before budget admission, a failed count retains the source view inside the
+planner and retries the remaining policy checks there. It cannot enter the
+already-admitted snapshot path or bypass compaction/recovery requirements. Protocol repair wraps the same canonical pending request and rechecks the
+changed envelope on the frozen history, without starting another compaction job.
+Accepted native steering invalidates the snapshot before a fresh preparation.
+Newly completed worker evidence participates at the next logical inference.

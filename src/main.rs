@@ -34,11 +34,33 @@ fn run_command(command: AppResult) -> Result<(), String> {
             prompt,
             conversation_id,
         } => run_ask(&prompt, conversation_id.as_ref())?,
-        AppResult::ConversationCompact { .. } => {
-            return Err(
-                "Conversation compaction is disabled; context comes from the complete session"
-                    .into(),
+        AppResult::ConversationCompact { id, depth } => {
+            let store = ConversationStore::from_user_data()?;
+            let saved = store.load(&id)?;
+            let settings = resolve_settings_for_agent(
+                &SettingsStore::from_user_config()?.load()?,
+                Path::new("agents/atlas.toml"),
+            )?;
+            let workspace = saved.metadata.workspace_path.unwrap_or(
+                std::env::current_dir().map_err(|_| "Could not resolve CLI starting directory")?,
             );
+            let workspace = workspace.as_path();
+            let workspace = atlas_agentic::conversations::validate_workspace(workspace)?;
+            let runtime =
+                build_runtime_with_settings(&workspace, Path::new("agents/atlas.toml"), &settings)?;
+            let result = ConversationService::new(&runtime, &store, settings.history_limit)
+                .compact_depth_cancellable(
+                    &id,
+                    depth,
+                    &mut |p| {
+                        eprintln!(
+                            "Compacting context: {}/{}",
+                            p.completed_blocks, p.total_blocks
+                        )
+                    },
+                    None,
+                )?;
+            println!("{}", result.message);
         }
         AppResult::ConversationList => {
             let conversations = ConversationStore::from_user_data()?.list()?;

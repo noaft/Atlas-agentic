@@ -2177,3 +2177,16 @@ test("saved interrupted work retains its conversation identity and pauses the qu
   await store.send();
   expect(api.askCalls[1].conversationId).toBe(first.id);
 });
+
+test("event compaction inspection stays with its owning chat and ignores stale refreshes", async()=>{
+ const api=new FakeApi();api.conversations=[first,second];api.loads.set(first.id,async()=>savedConversation(first));api.loads.set(second.id,async()=>savedConversation(second));
+ const pending=deferred<import("./types").EventCompactionView>();
+ const view={checkpointId:"checkpoint-first",roots:[],warnings:[],inputBefore:8000,inputAfter:3000,targetReached:true};
+ (api as AtlasApi).loadCompaction=async(id)=>id===first.id?pending.promise:{...view,checkpointId:"checkpoint-second"};
+ const store=new ChatStore(api);await store.initialize();
+ await store.selectConversation(first.id);store.setDraft("first draft");
+ await store.selectConversation(second.id);await Promise.resolve();
+ pending.resolve(view);await Promise.resolve();await Promise.resolve();
+ expect(store.getState().eventCompaction?.checkpointId).toBe("checkpoint-second");expect(store.getState().draftText).not.toBe("first draft");
+ await store.selectConversation(first.id);await Promise.resolve();expect(store.getState().eventCompaction?.checkpointId).toBe("checkpoint-first");expect(store.getState().draftText).toBe("first draft");
+});

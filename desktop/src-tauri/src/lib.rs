@@ -73,6 +73,7 @@ pub fn run() {
             agent_commands::resolve_agent_run_approval,
             commands::list_conversations,
             commands::load_conversation,
+            commands::load_compaction,
             commands::rename_conversation,
             commands::delete_conversation,
             commands::load_settings,

@@ -30,6 +30,38 @@ pub struct ContextPreparationRequest<'a> {
     pub latest_usage: Option<&'a ModelUsage>,
 }
 pub trait RuntimeContext {
+    /// Recheck changed repair envelopes on the supplied frozen sources. Custom
+    /// context policies override this hook without reprojecting or compacting.
+    fn preflight_frozen_with_control(
+        &self,
+        agent: &dyn Agent,
+        request: &ContextPreparationRequest<'_>,
+        prepared: PreparedContext,
+        events: &mut dyn FnMut(&ToolEvent),
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<PreparedContext, String> {
+        preflight_snapshot(agent, request, prepared, events, interrupted)
+    }
+    fn set_native_envelope(&mut self, _native: bool) {}
+    fn record_frozen_prepared(&mut self, _input: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn canonical_evidence(
+        &self,
+        _sequence: u32,
+        _tool: &str,
+        _args: &serde_json::Value,
+        _success: bool,
+        _output: &str,
+        _native_execution: bool,
+    ) -> Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
+    fn prepared_input(&self) -> Option<&str> {
+        None
+    }
+
     fn check_cancelled(&self) -> Result<(), String> {
         Ok(())
     }
@@ -68,6 +100,32 @@ pub struct CancellableContext<'a> {
     pub cancelled: Option<&'a std::sync::atomic::AtomicBool>,
 }
 impl RuntimeContext for CancellableContext<'_> {
+    fn preflight_frozen_with_control(
+        &self,
+        agent: &dyn Agent,
+        request: &ContextPreparationRequest<'_>,
+        prepared: PreparedContext,
+        events: &mut dyn FnMut(&ToolEvent),
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<PreparedContext, String> {
+        self.check_cancelled()?;
+        self.inner
+            .preflight_frozen_with_control(agent, request, prepared, events, &|| {
+                interrupted() || self.check_cancelled().is_err()
+            })
+    }
+
+    fn set_native_envelope(&mut self, native: bool) {
+        self.inner.set_native_envelope(native);
+    }
+    fn prepared_input(&self) -> Option<&str> {
+        self.inner.prepared_input()
+    }
+    fn record_frozen_prepared(&mut self, input: &str) -> Result<(), String> {
+        self.check_cancelled()?;
+        self.inner.record_frozen_prepared(input)
+    }
+
     fn check_cancelled(&self) -> Result<(), String> {
         if self
             .cancelled
@@ -135,27 +193,79 @@ impl RuntimeContext for StaticContext<'_> {
         })
     }
 }
-fn preflight_snapshot(
+pub(crate) fn preflight_snapshot(
+    agent: &dyn Agent,
+    request: &ContextPreparationRequest<'_>,
+    prepared: PreparedContext,
+    events: &mut dyn FnMut(&ToolEvent),
+    interrupted: &dyn Fn() -> bool,
+) -> Result<PreparedContext, String> {
+    preflight_snapshot_policy(agent, request, prepared, events, interrupted, 0, false)
+}
+pub(crate) fn preflight_snapshot_policy(
     agent: &dyn Agent,
     request: &ContextPreparationRequest<'_>,
     mut prepared: PreparedContext,
     events: &mut dyn FnMut(&ToolEvent),
     interrupted: &dyn Fn() -> bool,
+    margin: u64,
+    require_fit: bool,
 ) -> Result<PreparedContext, String> {
     let limits = agent.model_limits()?;
     if let Some(limits) = limits {
         limits.validate()?;
         prepared.max_output_tokens = Some(
-            agent
-                .memory_policy()
-                .cloned()
-                .unwrap_or_default()
-                .output_reserve_tokens
+            prepared
+                .max_output_tokens
+                .unwrap_or_else(|| {
+                    agent
+                        .memory_policy()
+                        .cloned()
+                        .unwrap_or_default()
+                        .output_reserve_tokens
+                })
                 .min(limits.max_output_tokens),
+        );
+    }
+    let (input_limit, output_limit) = agent.independent_token_limits()?;
+    if let Some(max) = output_limit {
+        prepared.max_output_tokens = Some(
+            prepared
+                .max_output_tokens
+                .unwrap_or_else(|| {
+                    agent
+                        .memory_policy()
+                        .cloned()
+                        .unwrap_or_default()
+                        .output_reserve_tokens
+                })
+                .min(max),
         );
     }
     let estimate =
         agent.estimate_request_with_control(&agent_request(&prepared, request), interrupted)?;
+    let budget = limits
+        .map(|l| {
+            l.context_window
+                .saturating_sub(prepared.max_output_tokens.unwrap_or_default())
+        })
+        .into_iter()
+        .chain(input_limit)
+        .min();
+    if require_fit && budget.zip(estimate).is_none() {
+        return Err(
+            "Checkpoint recovery requires known capacity and a positive context fit check".into(),
+        );
+    }
+    if budget
+        .zip(estimate)
+        .is_some_and(|(budget, count)| count.tokens >= budget.saturating_sub(margin))
+    {
+        return Err("Request exceeds protected context budget".into());
+    }
+    if estimate.is_some_and(|e| input_limit.is_some_and(|max| e.tokens >= max)) {
+        return Err("Request exceeds model input capacity".into());
+    }
     if let Some(limits) = limits {
         let reserve = prepared.max_output_tokens.unwrap_or_default();
         if estimate.is_some_and(|e| e.tokens.saturating_add(reserve) >= limits.context_window) {
@@ -166,16 +276,20 @@ fn preflight_snapshot(
     }
     if estimate.is_some() {
         let status = ContextStatus {
-            available: limits.is_some(),
-            message: if limits.is_some() {
-                "Context checked before inference; compaction is disabled"
+            available: limits.is_some() || input_limit.is_some(),
+            message: if limits.is_some() || input_limit.is_some() {
+                "Context checked before inference"
             } else {
                 "Model capacity unknown; configure model limits to check context fit"
             }
             .into(),
             estimated: estimate.is_some_and(|e| e.estimated),
             input_tokens: estimate.map(|e| e.tokens),
-            max_tokens: limits.map(|l| l.context_window),
+            max_tokens: limits
+                .map(|l| l.context_window)
+                .into_iter()
+                .chain(input_limit)
+                .min(),
         };
         events(&ToolEvent::ContextStatus { status });
     }

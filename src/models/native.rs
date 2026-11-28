@@ -188,6 +188,14 @@ impl ModelProvider for NativeProvider {
     fn model_name(&self) -> Option<&str> {
         Some(&self.config.model)
     }
+    fn independent_token_limits(&self) -> Result<(Option<u64>, Option<u64>), String> {
+        let _ = self.model_limits()?;
+        let info = self.metadata.get().and_then(Option::as_ref);
+        Ok((
+            info.and_then(|m| m.input_token_limit),
+            info.and_then(|m| m.max_output_tokens),
+        ))
+    }
     fn model_limits(&self) -> Result<Option<ModelLimits>, String> {
         let metadata = self.metadata.get_or_init(|| {
             super::discovery::discover_models(&self.config)

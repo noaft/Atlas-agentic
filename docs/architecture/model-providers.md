@@ -86,6 +86,11 @@ Official API references: [OpenAI](https://developers.openai.com/api/docs/guides/
 [Gemini](https://aistudio.google.com/api-reference/tokens/count-tokens),
 [DeepSeek offline counting](https://api-docs.deepseek.com/quick_start/token_usage/).
 
+An adapter may publish independent input/output maxima from selected model
+metadata through `independent_token_limits`. The event planner enforces the
+input limit even when the provider publishes no combined window. Independent
+maxima never imply a combined capacity.
+
 ## Summary generation
 
 The agent and provider expose `summarize_with_control` for compaction. All five

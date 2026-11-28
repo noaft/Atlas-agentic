@@ -7,7 +7,10 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 thread_local! {static TRACE:RefCell<Option<Trace>>=const{RefCell::new(None)};}
 #[derive(Clone)]
 pub(crate) struct Trace {
@@ -16,6 +19,13 @@ pub(crate) struct Trace {
     run: Option<String>,
     parent_run: Option<String>,
     fork_cursor: Option<super::ContextCursor>,
+    read_grants: BTreeMap<u64, BTreeSet<String>>,
+    read_index: std::sync::Arc<std::sync::Mutex<ReadIndex>>,
+}
+#[derive(Default)]
+struct ReadIndex {
+    last_sequence: u64,
+    parents: BTreeMap<String, String>,
 }
 pub(crate) struct Guard {
     previous: Option<Trace>,
@@ -49,6 +59,8 @@ impl Trace {
             run: None,
             parent_run: None,
             fork_cursor: None,
+            read_grants: BTreeMap::new(),
+            read_index: Default::default(),
         }
     }
     pub fn freeze(&self) -> Result<Self, String> {
@@ -58,6 +70,207 @@ impl Trace {
             trace.fork_cursor = Some(self.journal.metadata()?.context_cursor);
         }
         Ok(trace)
+    }
+    pub(crate) fn freeze_for_readback(&self, include_parent: bool) -> Result<Self, String> {
+        let mut frozen = self.freeze()?;
+        frozen.read_grants.clear();
+        if !include_parent {
+            return Ok(frozen);
+        }
+        let events = self.journal.snapshot_events()?;
+        let selection = events
+            .iter()
+            .rev()
+            .find(|e| {
+                e.data["agentRunId"].as_str() == self.run.as_deref()
+                    && matches!(
+                        e.kind.as_str(),
+                        "context_prepared" | "child_context_prepared"
+                    )
+            })
+            .map(|e| e.data.get("selection").unwrap_or(&e.data));
+        if let Some(selection) = selection {
+            let ids = selection["historyItemIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain(
+                    selection["manifest"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|item| {
+                            if item["mode"] != "selected" {
+                                return None;
+                            }
+                            let id = item["itemId"].as_str()?;
+                            let (sequence, part) = id.split_once(':')?;
+                            let pointer = part.strip_suffix(":v1")?;
+                            let sequence = sequence.parse::<u64>().ok()?;
+                            let raw = events
+                                .iter()
+                                .find(|e| e.sequence == sequence)?
+                                .data
+                                .pointer(pointer)?;
+                            let output = raw.as_str()?;
+                            let hash = format!("{:x}", Sha256::digest(output.as_bytes()));
+                            (item["sha256"].as_str() == Some(hash.as_str())).then_some(id)
+                        }),
+                );
+            for id in ids {
+                let Some((sequence, part)) = id.split_once(':') else {
+                    continue;
+                };
+                let Some(pointer) = part.strip_suffix(":v1") else {
+                    continue;
+                };
+                let Ok(sequence) = sequence.parse::<u64>() else {
+                    continue;
+                };
+                let Some(event) = events.iter().find(|e| e.sequence == sequence) else {
+                    continue;
+                };
+                if event.data.pointer(pointer).is_some()
+                    && self.can_read_part(event, pointer, &events)
+                {
+                    frozen
+                        .read_grants
+                        .entry(sequence)
+                        .or_default()
+                        .insert(pointer.into());
+                }
+            }
+        }
+        Ok(frozen)
+    }
+    fn owns_read_event(&self, event: &super::SessionEvent, events: &[super::SessionEvent]) -> bool {
+        let Some(own) = self.run.as_deref() else {
+            return true;
+        };
+        let Some(mut run) = event.data["agentRunId"].as_str() else {
+            return false;
+        };
+        let mut visited = BTreeSet::new();
+        while visited.insert(run) {
+            if run == own {
+                return true;
+            }
+            let Some(parent) = events.iter().find_map(|e| {
+                (e.data["agentRunId"].as_str() == Some(run))
+                    .then(|| e.data["parentAgentRunId"].as_str())
+                    .flatten()
+            }) else {
+                return false;
+            };
+            run = parent;
+        }
+        false
+    }
+    fn can_read_part(
+        &self,
+        event: &super::SessionEvent,
+        pointer: &str,
+        events: &[super::SessionEvent],
+    ) -> bool {
+        self.owns_read_event(event, events)
+            || self.read_grants.get(&event.sequence).is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    pointer == part
+                        || pointer
+                            .strip_prefix(part)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+            })
+    }
+    pub(crate) fn read_snapshot(
+        &self,
+        args: &super::readback::ReadArgs,
+    ) -> Result<super::readback::ReadSnapshot, String> {
+        self.check()?;
+        let scope = serde_json::to_vec(&(self.journal.id(), &self.run, &self.read_grants))
+            .map_err(|_| "Could not fingerprint session read scope")?;
+        let scope_digest = format!("{:x}", Sha256::digest(scope));
+        let mut index = self
+            .read_index
+            .lock()
+            .map_err(|_| "Session read index unavailable")?;
+        self.journal.with_events(|events| {
+            let first_new = events.partition_point(|event| event.sequence <= index.last_sequence);
+            for event in &events[first_new..] {
+                if let (Some(run), Some(parent)) = (
+                    event.data["agentRunId"].as_str(),
+                    event.data["parentAgentRunId"].as_str(),
+                ) {
+                    index
+                        .parents
+                        .entry(run.into())
+                        .or_insert_with(|| parent.into());
+                }
+            }
+            index.last_sequence = events.last().map_or(0, |event| event.sequence);
+            let (_, end, sequence) = args.bounds(index.last_sequence)?;
+            let first = events.partition_point(|event| event.sequence < sequence);
+            let last = events.partition_point(|event| event.sequence < end);
+            let mut selected = Vec::new();
+            for event in &events[first.min(last)..last] {
+                let owns = match self.run.as_deref() {
+                    None => true,
+                    Some(own) => {
+                        let mut run = event.data["agentRunId"].as_str();
+                        let mut seen = BTreeSet::new();
+                        let mut allowed = false;
+                        while let Some(current) = run {
+                            if current == own {
+                                allowed = true;
+                                break;
+                            }
+                            if !seen.insert(current) {
+                                break;
+                            }
+                            run = index.parents.get(current).map(String::as_str);
+                        }
+                        allowed
+                    }
+                };
+                let data = if owns {
+                    Some(event.data.clone())
+                } else {
+                    self.read_grants.get(&event.sequence).map(|parts| {
+                        let fields: serde_json::Map<String, Value> = parts
+                            .iter()
+                            .filter_map(|part| {
+                                event
+                                    .data
+                                    .pointer(part)
+                                    .map(|value| (part.clone(), value.clone()))
+                            })
+                            .collect();
+                        json!({"fields":fields,"withheld":true})
+                    })
+                };
+                if let Some(data) = data {
+                    selected.push(super::readback::ReadEvent {
+                        sequence: event.sequence,
+                        kind: event.kind.clone(),
+                        turn_id: event.turn_id.clone(),
+                        timestamp: event.timestamp,
+                        agent_run_id: event.data["agentRunId"].as_str().map(str::to_owned),
+                        truncated: event.truncated,
+                        content: serde_json::to_string(&data)
+                            .map_err(|_| "Could not encode session evidence")?,
+                    });
+                    if selected.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            Ok(super::readback::ReadSnapshot {
+                scope_digest,
+                last_sequence: index.last_sequence,
+                events: selected,
+            })
+        })
     }
     pub fn child(&self, run: &str) -> Self {
         Self {
@@ -144,7 +357,16 @@ impl RuntimeContext for WorkerContext<'_> {
             &|| interrupted() || self.trace.is_some_and(|t| t.check().is_err()),
         )?;
         if let Some(trace) = self.trace {
-            trace.record("child_context_prepared",json!({"source":"frozen_child_snapshot_and_current_continuation","parentCursor":trace.fork_cursor,"historyMessages":prepared.history.len(),"historyFingerprint":crate::conversations::memory_fingerprint(&prepared.history)?,"input":request.input,"inputSha256":format!("{:x}",Sha256::digest(request.input.as_bytes())),"model":agent.model_name(),"maxOutputTokens":prepared.max_output_tokens,"imageCount":request.images.len(),"toolNames":request.tools.iter().map(|t|&t.name).collect::<Vec<_>>()}))?;
+            let history_ids = trace
+                .read_grants
+                .iter()
+                .flat_map(|(sequence, parts)| {
+                    parts
+                        .iter()
+                        .map(move |part| format!("{sequence}:{part}:v1"))
+                })
+                .collect::<Vec<_>>();
+            trace.record("child_context_prepared",json!({"historyItemIds":history_ids,"manifest":[],"source":"frozen_child_snapshot_and_current_continuation","parentCursor":trace.fork_cursor,"historyMessages":prepared.history.len(),"historyFingerprint":crate::conversations::memory_fingerprint(&prepared.history)?,"input":request.input,"inputSha256":format!("{:x}",Sha256::digest(request.input.as_bytes())),"model":agent.model_name(),"maxOutputTokens":prepared.max_output_tokens,"imageCount":request.images.len(),"toolNames":request.tools.iter().map(|t|&t.name).collect::<Vec<_>>()}))?;
         }
         Ok(prepared)
     }

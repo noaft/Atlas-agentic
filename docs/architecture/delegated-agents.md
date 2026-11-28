@@ -39,9 +39,9 @@ Every call explicitly supplies tools, including an empty array for a model-only 
 
 Child tools retain the owning chat's workspace and permission-mode snapshot. Full access does not elevate OS permissions. Giving `exec_command` grants general shell capability, including file writes: omit it from read-only workers. Skills/instructions cannot grant tools.
 
-`fork` freezes the parent's effective model context: session-derived history and historical evidence, plus the current pending request/tool continuation. Compaction is disabled in active chat flows. It does not copy parent system authority or follow subsequent conversation updates. Screenshot attachments are not copied. `task_only` receives its task without parent conversation/history. Neither mode carries private memory from earlier runs.
+`fork` freezes the parent's effective model context: the root's selected raw history and verified summaries, plus the actual current input after continuation compaction. Root compaction cannot change an existing child snapshot. A child cannot publish a root checkpoint. It does not copy parent system authority or follow subsequent conversation updates. Screenshot attachments are not copied. `task_only` receives its task without parent conversation/history. Neither mode carries private memory from earlier runs.
 
-Known child model limits are checked before each model request, including repair/tool continuations. A snapshot that does not fit fails explicitly; the protected snapshot is never silently truncated or compacted by replaying tools. Unknown capacities remain unknown.
+Known child model limits are checked before each model request, including repair/tool continuations. Independent input-only and output-only maxima constrain the frozen child request separately; their sum never invents a combined context capacity. A snapshot that does not fit fails explicitly; the protected snapshot is never silently truncated or compacted by replaying tools. Unknown capacities remain unknown.
 
 ## Execution and lifecycle
 

@@ -1,8 +1,8 @@
 # Thiết kế compact theo event cho Atlas
 
-**Trạng thái:** Thiết kế đã được người dùng duyệt ngày 28/11/2026; đang triển khai. Các hợp đồng runtime mô tả phần đã thực hiện.
+**Trạng thái:** Đã duyệt ngày 28/11/2026. Triển khai chung cho CLI/desktop nằm trong `src/sessions/compaction/`; các hợp đồng runtime mô tả hành vi hiện tại.
 **Ngày:** 28/11/2026.
-**Nền tảng:** Một file session cho mỗi chat; context được tính từ session; compact hiện đang tắt.
+**Nền tảng:** Một file session cho mỗi chat. Có compact thủ công; auto mặc định tắt và có thể bật qua cấu hình.
 **Phạm vi:** Desktop, CLI và runtime dùng chung; hỗ trợ compact giữa một root turn dài.
 
 Đối chiếu với hợp đồng hiện hành: [session](sessions.md), [context hội thoại](conversations.md), [live input](live-chat-input.md), [wakeup](wakeup.md), [provider](model-providers.md), [delegation](delegated-agents.md). Thiết kế này được duyệt theo yêu cầu “Xong rồi triển khai đi bro”; trạng thái thực hiện được ghi riêng trong các hợp đồng hiện hành.
@@ -17,7 +17,7 @@ Người dùng đã đồng ý với hướng:
 - Bảo vệ công việc đang chạy/chờ xử lý; phần đã xử lý xong trong cùng turn vẫn có thể compact.
 - Session gốc vẫn là nguồn dữ liệu duy nhất cho chat.
 
-Bản này đề xuất chi tiết cách hiện thực những ý trên. Các ngưỡng token, số lượt gần đây, định dạng checkpoint, thuật toán chọn đoạn và giao diện dưới đây là lựa chọn của tác giả để người dùng xem xét, chưa phải các thông số đã được người dùng chốt riêng.
+Bản này cụ thể hóa hướng đã được duyệt. Các ngưỡng token, số lượt gần đây và ngân sách là default có thể cấu hình; chưa được tối ưu bằng benchmark trên model production.
 
 **Ý nghĩa của “compact”:** thay một phần context gửi model bằng thông tin gọn hơn. Không xóa event gốc, không thu nhỏ lịch sử hiển thị, không khởi động lại công việc và không thực thi lại tool.
 
@@ -563,14 +563,14 @@ Không lưu payload prompt/token cache ra một file cache mới.
 
 ## 16. Phân chia trách nhiệm trong code
 
-Các tên module mới dưới đây là đề xuất, chưa tồn tại:
+Phân chia triển khai hiện tại; engine được đặt cùng source/session contracts:
 
 | Khu vực | Trách nhiệm dự kiến |
 | --- | --- |
 | `src/sessions/` | Schema V3, checkpoint atomic, DAG validation, source refs và đọc lại event |
 | `src/sessions/projection.rs` | View chat từ raw events; context projection theo frontier mà không lặp coverage |
 | `src/runtime/context.rs` | Chuẩn bị request, token budget, trigger và context planner |
-| `src/runtime/compaction/` | Chọn vùng, lập kế hoạch leaf/merge, structured summarizer, validation và bounded operation |
+| `src/sessions/compaction/` | Chọn vùng, lập kế hoạch leaf/merge, structured summarizer, validation và bounded operation |
 | `src/runtime.rs`, `src/runtime/wakeup.rs` | Source-aware live continuation, observed revisions, safe boundaries và giữ nguyên execution ownership |
 | `src/models/`, `src/agents/` | Controlled summary request không tool, adapter capability/count, retry classification và usage |
 | `src/diagnostics.rs` | Safe operation metadata/usage counters, không log summary/prompt/source content và không nhầm numeric tokens với credentials |
@@ -677,3 +677,11 @@ Các quyết định còn lại như tên struct, cách chia file nhỏ và chi 
 - [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching): động cơ giữ prefix ổn định; cache không thay thế kiểm tra đúng context.
 
 Fan-in ba, pin/observed protocol, multi-range frontier, schema V3 và các con số cấu hình trong bản này là đề xuất thiết kế cho Atlas, không phải kết quả benchmark từ các nguồn trên.
+
+## 22. Xác minh triển khai ngày 28/11/2026
+
+- Rust core: 770 test pass; ba lỗi macOS đã có từ baseline vẫn còn: `scoped_synchronous_commands_are_visible_and_count_toward_manager_limits`, `quick_commands_complete_and_slow_commands_yield_with_incremental_output`, `rejects_a_non_unicode_automatic_workspace`.
+- Native desktop: 82 test pass; frontend: 395 test pass. Cả hai bộ formatting và Clippy đều pass; frontend build và Tauri debug build không bundle thành công trên macOS.
+- Đã review độc lập phần provider, quyền đọc lại, giao diện và tích hợp toàn bộ; các lỗi chặn đã có regression test và được sửa.
+- Kiểm thử dùng provider giả và thư mục dữ liệu riêng. Fixture so sánh raw/masking/structured qua hai tầng merge kiểm tra giữ bằng chứng; chưa đo chất lượng ngôn ngữ, latency hay chi phí của model production.
+- Chưa xác minh GUI thủ công hoặc hành vi native Windows. Auto vẫn là opt-in trong `[event_compaction]` của agent; giới hạn model chưa biết không được suy ra từ tên model.

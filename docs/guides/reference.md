@@ -487,9 +487,10 @@ next manual message carries the preceding tool results and errors. Transient
 model/preflight failures retry five additional times, with interruptible backoff;
 completed tools never replay. Exhaustion pauses the chat until another message.
 
-Compaction is disabled. Complete session-derived context is budget-checked before
-inference and fails explicitly if too large. There are no new memory files or
-summary requests. The context ring shows the latest chat-model input/output usage
+Event compaction stores derived summaries and checkpoints inside the same session
+file; manual commands and optional automatic preparation use settled evidence.
+The complete rendered request is budget-checked before inference, including all
+protected work. The context ring shows the latest chat-model input/output usage
 and retains provider/source identity; absent usage or unknown capacity stays
 unknown. Saved agent `/name task` dispatch remains available. Deleted sessions
 move to local trash for manual recovery.
@@ -616,3 +617,21 @@ or memory writes. Technical diagnostic logs remain separate and rotating. See th
 [session and log contract](../architecture/sessions.md) for layout, recovery,
 context cursors and privacy. Defaults live in `config/observability.toml`;
 `ATLAS_OBSERVABILITY_CONFIG` can select a complete replacement TOML policy.
+
+### Compacting event context
+
+Use `atlas conversation compact <id>` to compact settled evidence in a saved chat;
+add `--deep` to attempt further leaf/three-node merges within the configured job
+and deadline budgets. On desktop, select **Compact context** in the slash task
+picker. The summary disclosure preserves the complete original transcript and
+shows the source event ranges; **Compact further** requests deep compaction.
+
+Automatic compaction is opt-in through the agent's `[event_compaction]` policy.
+Defaults are defined in `config/event-compaction.toml`: trigger 75%, target 50%,
+protect two recent exchanges and two observed work units, at most four summary
+jobs, five additional attempts per job and a 120-second operation deadline.
+Unknown model capacity must be configured before compacting. Compaction reduces
+model context, not the session file on disk. Original events, failures and unknown
+outcomes remain available; active work is never rerun. See the approved
+[event compaction design](../architecture/event-compaction.md) and current
+[session contract](../architecture/sessions.md).

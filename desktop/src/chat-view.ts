@@ -1,3 +1,4 @@
+import {createEventCompactionView} from "./event-compaction-view";
 import { agentRunsRevision, createAgentRuns } from "./agent-runs";
 import type { ProcessOutputView } from "./process-types";
 import { createCompactionStatus } from "./compaction-status";
@@ -362,7 +363,11 @@ export function mountChat(root: HTMLElement, store: ChatStore): () => void {
     () => {void store.cancelCompaction();},
     () => {void syncComposerRequest(() => store.retryCompaction());},
   );
-  notices.before(compactionStatus.element);
+  const eventCompaction=createEventCompactionView(()=>{
+    const task=store.getState().tasks.find(task=>task.id==="conversation.compact");
+    if(task)void syncComposerRequest(()=>store.runTask(task,{depth:"deep"},{preserveDraft:true}));
+  });
+  notices.before(compactionStatus.element,eventCompaction.element);
   const agentRuns = createAgentRuns({list: store.listAgentRuns, cancel: store.cancelAgentRun, approve: store.resolveAgentRunApproval}, {inline: true});
   chatScreen.append(composer.element, dialog);
   composer.replaceDraft(store.getState().draftText);
@@ -756,6 +761,9 @@ export function mountChat(root: HTMLElement, store: ChatStore): () => void {
     }
 
     notices.replaceChildren();
+    const compactTask=state.tasks.find(task=>task.id==="conversation.compact");
+    eventCompaction.update({sessionId:state.activeSessionId,view:state.eventCompaction??null,error:state.compactionInspectionError??null,
+      busy:!compactTask || !!taskUnavailableReason(compactTask,state)});
     const retryTask = state.tasks.find(task => task.id === state.compactionFailure?.task?.id);
     compactionStatus.update({
       sessionId: state.activeSessionId, progress: state.compactionProgress, message: state.compactionMessage,

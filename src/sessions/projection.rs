@@ -1,5 +1,5 @@
 //! Reconstruct display and model history without executing any recorded action.
-use super::{SessionEvent, SessionMetadata};
+use super::{compaction::Item, SessionEvent, SessionMetadata};
 use crate::conversations::{
     ActivityCollector, ActivityTurn, Conversation, ConversationMessage, MessageRole,
 };
@@ -239,7 +239,7 @@ fn render(v: &Value) -> String {
 fn legacy_evidence(
     events: &[&SessionEvent],
     live_tools: &HashSet<&str>,
-) -> Result<HashMap<u64, Vec<ConversationMessage>>, String> {
+) -> Result<HashMap<u64, Vec<Item>>, String> {
     // Store only row identity and steering time; transcript text is copied
     // into the actual request exactly once by the normal message projection.
     let mut rows = HashMap::<&str, Vec<(u64, Option<DateTime<Utc>>)>>::new();
@@ -259,7 +259,7 @@ fn legacy_evidence(
             .or_default()
             .push((e.sequence, steer));
     }
-    let mut before = HashMap::<u64, Vec<ConversationMessage>>::new();
+    let mut before = HashMap::<u64, Vec<Item>>::new();
     for e in events
         .iter()
         .filter(|e| e.kind == "legacy_activity" && !live_tools.contains(e.turn_id.as_str()))
@@ -276,7 +276,7 @@ fn legacy_evidence(
         let activity: ActivityTurn = serde_json::from_value(e.data["activity"].clone())
             .map_err(|_| "Invalid imported activity")?;
         let mut index = 0;
-        for record in activity.records {
+        for (part, record) in activity.records.into_iter().enumerate() {
             while index + 1 < following.len()
                 && following[index]
                     .1
@@ -293,11 +293,15 @@ fn legacy_evidence(
             before
                 .entry(following[index].0)
                 .or_default()
-                .push(ConversationMessage {
-                    role: MessageRole::Assistant,
-                    content,
-                    created_at: record.created_at,
-                });
+                .push(Item::new(
+                    e,
+                    &format!("/activity/records/{part}"),
+                    ConversationMessage {
+                        role: MessageRole::Assistant,
+                        content,
+                        created_at: record.created_at,
+                    },
+                ));
         }
     }
     Ok(before)
@@ -307,6 +311,12 @@ pub(super) fn model_history(
     events: &[SessionEvent],
     exclude_turn: Option<&str>,
 ) -> Result<Vec<ConversationMessage>, String> {
+    Ok(super::compaction::Frontier::default()
+        .render(&source_items(events)?, exclude_turn)
+        .0)
+}
+
+pub(super) fn source_items(events: &[SessionEvent]) -> Result<Vec<Item>, String> {
     let events = ordered(events);
     // Tool sequence numbers are scoped to each run and turn, including children.
     let key = |e: &SessionEvent| {
@@ -327,6 +337,11 @@ pub(super) fn model_history(
         .filter(|e| e.kind == "tool_call")
         .map(|e| e.turn_id.as_str())
         .collect::<HashSet<_>>();
+    let selected: HashSet<_> = events
+        .iter()
+        .filter(|e| e.kind == "context_evidence")
+        .map(|e| key(e))
+        .collect();
     let mut old_evidence = legacy_evidence(&events, &live_tools)?;
     let incomplete = events
         .iter()
@@ -338,9 +353,6 @@ pub(super) fn model_history(
         .collect::<HashSet<_>>();
     let mut history = Vec::new();
     for e in &events {
-        if Some(e.turn_id.as_str()) == exclude_turn {
-            continue;
-        }
         if let Some(records) = old_evidence.remove(&e.sequence) {
             history.extend(records);
         }
@@ -354,15 +366,84 @@ pub(super) fn model_history(
                     "[Interrupted assistant response: this partial text is incomplete.]\n",
                 );
             }
-            history.push(msg);
+            let part = match e.kind.as_str() {
+                "legacy_message" => "/message/content",
+                "user_input_accepted" => "/input/content",
+                "turn_started" => "/input",
+                _ => "/content",
+            };
+            history.push(Item::new(e, part, msg));
             continue;
         }
         let d = &e.data;
+        let historical = |body: String| ConversationMessage {
+            role: MessageRole::Assistant,
+            content: format!(
+                "[Historical Atlas activity{}{}] {body}",
+                d["agentRunId"]
+                    .as_str()
+                    .map(|id| format!(", child run {id}"))
+                    .unwrap_or_default(),
+                if e.truncated {
+                    " [truncated evidence]"
+                } else {
+                    ""
+                }
+            ),
+            created_at: e.timestamp,
+        };
+        if e.kind == "context_evidence" {
+            if let Some(anchor) = d["errorAnchor"].as_str() {
+                history.push(Item::new(
+                    e,
+                    "/errorAnchor",
+                    historical(format!("Unresolved error: {anchor}")),
+                ));
+            }
+            history.push(Item::new(
+                e,
+                "/output",
+                historical(text(d, "output").into()),
+            ));
+            continue;
+        }
+        if e.kind == "saved_activity" && !live_tools.contains(e.turn_id.as_str()) {
+            let activity: ActivityTurn = serde_json::from_value(d["activity"].clone())
+                .map_err(|_| "Invalid saved activity")?;
+            for (index, record) in activity.records.into_iter().enumerate() {
+                history.push(Item::new(
+                    e,
+                    &format!("/activity/records/{index}"),
+                    historical(format!(
+                        "{} {} {}",
+                        record.summary,
+                        record.arguments.unwrap_or_default(),
+                        record.details.unwrap_or_default()
+                    )),
+                ));
+            }
+            continue;
+        }
+        let part = match e.kind.as_str() {
+            "tool_call" => "/arguments",
+            "approval_requested" => "/request",
+            "tool_started" => "/tool",
+            "child_run_started" => "/agentRunId",
+            "assistant" => "/content",
+            "tool_result" => "/success",
+            "tool_denied" => "/summary",
+            "model_error" => "/error",
+            "progress" => "/message",
+            "wakeup" => "",
+            "saved_activity" => "/activity/records",
+            _ => "/status",
+        };
         let body = match e.kind.as_str() {
             "progress" => format!(
                 "Atlas progress (not a completed action): {}",
                 text(d, "message")
             ),
+            "approval_requested" => format!("Approval requested for {}", render(&d["request"])),
             "tool_call" => format!(
                 "Tool request {} with arguments {}",
                 text(d, "tool"),
@@ -372,17 +453,26 @@ pub(super) fn model_history(
                 "{} started; its outcome is unknown. No completion was recorded.",
                 text(d, "tool")
             ),
+            "child_run_started" => format!("Child run {} started", text(d, "agentRunId")),
+            "child_run_finished" => format!(
+                "Child run {} finished with status {}",
+                text(d, "agentRunId"),
+                text(d, "status")
+            ),
+            "assistant" if d["agentRunId"].is_string() && d["status"] != "superseded" => {
+                format!("Child reported: {}", text(d, "content"))
+            }
             "tool_denied" => format!("{} was denied: {}", text(d, "tool"), text(d, "summary")),
             "tool_result" => format!(
-                "{} {}: {}\n{}",
+                "{} {} (success={}): {}",
                 text(d, "tool"),
                 if d["success"] == true {
                     "succeeded"
                 } else {
                     "failed"
                 },
-                text(d, "summary"),
-                text(d, "details")
+                d["success"],
+                text(d, "summary")
             ),
             "model_error" => format!("Model request failed: {}", text(d, "error")),
             "wakeup" => format!("Execution update: {}", d),
@@ -390,39 +480,17 @@ pub(super) fn model_history(
             "turn_finished" if matches!(text(d, "status"), "failed" | "stopped") => {
                 format!("Turn {}. {}", text(d, "status"), text(d, "error"))
             }
-            "saved_activity" if !live_tools.contains(e.turn_id.as_str()) => {
-                let activity: ActivityTurn = serde_json::from_value(d["activity"].clone())
-                    .map_err(|_| "Invalid saved activity")?;
-                let mut records = Vec::new();
-                for record in activity.records {
-                    records.push(format!(
-                        "{} {} {}",
-                        record.summary,
-                        record.arguments.unwrap_or_default(),
-                        record.details.unwrap_or_default()
-                    ));
-                }
-                if records.is_empty() {
-                    continue;
-                }
-                records.join("\n")
-            }
             _ => continue,
         };
-        let bounded = if e.truncated {
-            " [truncated evidence]"
-        } else {
-            ""
-        };
-        let scope = d["agentRunId"]
-            .as_str()
-            .map(|id| format!(", child run {id}"))
-            .unwrap_or_default();
-        history.push(ConversationMessage {
-            role: MessageRole::Assistant,
-            content: format!("[Historical Atlas activity{scope}{bounded}] {body}"),
-            created_at: e.timestamp,
-        });
+        history.push(Item::new(e, part, historical(body)));
+        if e.kind == "tool_result" && !selected.contains(&key(e)) && !text(d, "details").is_empty()
+        {
+            history.push(Item::new(
+                e,
+                "/details",
+                historical(text(d, "details").into()),
+            ));
+        }
     }
     Ok(history)
 }

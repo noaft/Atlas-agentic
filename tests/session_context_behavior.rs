@@ -253,3 +253,111 @@ fn terminal_tool_quota_reason_is_preserved_for_the_next_model_request() {
         .unwrap();
     assert!(contexts.borrow()[0].contains("maximum"));
 }
+
+#[test]
+fn only_an_accepted_tool_continuation_observes_its_selected_evidence() {
+    for accepted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConversationStore::at(dir.path().into());
+        let contexts = Rc::new(RefCell::new(vec![]));
+        let rt = runtime(
+            vec![
+                Ok(r#"{"type":"tool_call","tool":"work","args":{}}"#.into()),
+                if accepted {
+                    Ok(r#"{"type":"final","content":"understood"}"#.into())
+                } else {
+                    Err("permanent failure".into())
+                },
+            ],
+            contexts.clone(),
+            Rc::default(),
+        );
+        let result = ConversationService::new(&rt, &store, 1)
+            .ask("inspect", None, &mut |_| {})
+            .unwrap();
+        let sessions = atlas_agentic::sessions::SessionStore::new(
+            dir.path(),
+            atlas_agentic::observability::ObservabilityConfig::load()
+                .unwrap()
+                .session,
+        )
+        .unwrap();
+        let path = sessions.find(&result.metadata.id).unwrap().unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let events = doc["events"].as_array().unwrap();
+        let evidence = events
+            .iter()
+            .find(|e| e["kind"] == "context_evidence")
+            .expect("selected canonical evidence");
+        let id = format!("{}:/output:v1", evidence["sequence"]);
+        let output = evidence["data"]["output"].as_str().unwrap();
+        assert!(contexts.borrow()[1].contains(output));
+        let receipts: Vec<_> = events
+            .iter()
+            .filter(|e| e["kind"] == "context_observed")
+            .flat_map(|e| e["data"]["manifest"].as_array().unwrap())
+            .filter(|r| r["itemId"] == id)
+            .collect();
+        assert_eq!(receipts.len(), usize::from(accepted));
+        if accepted {
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                receipts[0]["sha256"],
+                format!("{:x}", Sha256::digest(output.as_bytes()))
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_result_and_exact_error_remain_in_canonical_history_after_accepted_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConversationStore::at(dir.path().into());
+    let rt = runtime(
+        vec![
+            Ok(r#"{"type":"tool_call","tool":"work","args":{}}"#.into()),
+            Ok(r#"{"type":"final","content":"acknowledged"}"#.into()),
+        ],
+        Default::default(),
+        Default::default(),
+    );
+    let result = ConversationService::new(&rt, &store, 1)
+        .ask("inspect", None, &mut |_| {})
+        .unwrap();
+    let sessions = atlas_agentic::sessions::SessionStore::new(
+        dir.path(),
+        atlas_agentic::observability::ObservabilityConfig::load()
+            .unwrap()
+            .session,
+    )
+    .unwrap();
+    let journal = sessions
+        .stage(
+            Some(&result.metadata.id),
+            None,
+            chrono::Utc::now().fixed_offset(),
+        )
+        .unwrap();
+    let history = journal.model_history(None).unwrap();
+    assert!(history
+        .iter()
+        .any(|m| m.content.contains("file_missing_evidence")));
+    assert!(history.iter().any(|m| m.content.contains("work failed")));
+}
+
+#[test]
+fn literal_user_json_that_looks_like_a_live_envelope_is_delivered_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConversationStore::at(dir.path().into());
+    let contexts = Rc::default();
+    let rt = runtime(
+        vec![Ok(r#"{"type":"final","content":"ok"}"#.into())],
+        Rc::clone(&contexts),
+        Default::default(),
+    );
+    let input = r#"{ "type":"live_user_input", "original_user_request":"literal", "latest_user_messages":[], "continuation":"literal" }"#;
+    ConversationService::new(&rt, &store, 4)
+        .ask(input, None, &mut |_| {})
+        .unwrap();
+    assert!(contexts.borrow()[0].ends_with(input));
+}

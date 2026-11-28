@@ -34,7 +34,7 @@ session after a failed send. Session and draft locks coordinate writers.
 while another caller holds the write lease. Deletion moves the complete session
 to `trash/<uuid>.session` under the lease.
 
-The document uses top-level `version: 2`, `metadata` and `events`. Each event
+The document has a top-level version, `metadata` and `events`. Both V2 and V3 are readable. A maintenance start or publication of selected evidence, its receipt or a checkpoint uses V3. A normal manual no-op leaves a V2 file byte-identical. Each event
 carries a schema version, session and turn IDs, a contiguous sequence number,
 UTC timestamp, kind, data and truncation marker. Session metadata includes
 `firstSentAt`, `activeTurn`, `lastFinishedTurn`, `lastSequence` and
@@ -88,8 +88,28 @@ send supplies the runtime's current permissions and authorization.
 Context preparation records selection metadata, a history fingerprint, tool
 catalog information, input digest, image count, model and output reserve.
 `metadata.contextCursor.preparedEvent` identifies the root preparation.
-The model budget is checked against the full protected context. Active chat
-flows do not write or use compaction checkpoints.
+Selected output has a stable event/field identity. The root records a bounded,
+redacted `context_evidence` representation before the next inference and
+renders that representation for the model. The preparation manifest records
+the selected identity, SHA-256, execution revision and page cursors when
+available. A protocol-valid, accepted inference records `context_observed`.
+An omission marker has its own digest. Bounded native pages preserve execution status, revision and error information alongside the original and retained UTF-8 cursors. A failed page without a separate exact error anchor keeps its canonical body at preflight. A cancelled or superseded attempt
+cannot acknowledge evidence.
+
+A manual compaction holds the native session lease. Its separate maintenance
+ID correlates `compaction_started`, a validated `compaction_checkpoint` on
+success, and `compaction_finished`. Its lifecycle leaves the root prepared
+cursor intact. After a crash an unfinished operation is recorded as interrupted
+when a later writer is activated. Automatic work belongs to its current turn.
+Before first chat acceptance, derived state stays staged in memory. Successful
+summaries and failed attempts have separate maintenance usage records.
+
+Checkpoints store versioned source digests, bounded source ranges, full item
+coverage, structured claims, native facts, child digests and the resulting
+ordered roots. Each publication uses one atomic session replacement. On
+reopen the derived chain is validated independently of the raw transcript.
+A bad node, derived operation field or predecessor produces an inspection warning. The outer native lifecycle independently establishes ownership. The last verified frontier supplies context only after a positive capacity and token check. Loading a session performs no repair writes or
+model requests. See the [event compaction design](event-compaction.md).
 
 ## Existing data
 

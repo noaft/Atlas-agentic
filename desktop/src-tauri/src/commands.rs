@@ -1140,6 +1140,18 @@ pub async fn load_conversation(
 }
 
 #[tauri::command]
+pub async fn load_compaction(
+    id: String,
+    state: State<'_, DesktopState>,
+) -> Result<atlas_agentic::sessions::compaction::CompactionView, String> {
+    let state = state.inner().clone();
+    run_blocking("desktop.load_compaction", move || {
+        state.store.compaction_view(&parse_id(&id)?)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn rename_conversation(
     id: String,
     title: String,
@@ -3759,7 +3771,7 @@ conversation_title_prompt = "Return a short title."
         );
     }
     #[test]
-    fn disabled_compact_validation_precedes_provider_setup() {
+    fn compact_rejects_invalid_arguments_or_missing_owner_before_provider_setup() {
         use atlas_agentic::tasks::{TaskRequest, COMPACT_TASK_ID};
         let data = TempDir::new().unwrap();
         let store = ConversationStore::at(data.path().join("history"));
@@ -3773,7 +3785,7 @@ conversation_title_prompt = "Return a short title."
                 Err("must not construct provider".into())
             }),
         );
-        assert!(super::list_tasks().is_empty());
+        assert!(super::list_tasks().iter().any(|t| t.id == COMPACT_TASK_ID));
         for task_id in ["unknown", COMPACT_TASK_ID] {
             let task = TaskRequest {
                 task_id: task_id.into(),
@@ -3782,7 +3794,11 @@ conversation_title_prompt = "Return a short title."
             };
             assert!(super::execute_task(task, &state, &mut |_| {})
                 .unwrap_err()
-                .contains("Unknown task"));
+                .contains(if task_id == COMPACT_TASK_ID {
+                    "saved conversation"
+                } else {
+                    "Unknown task"
+                }));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }

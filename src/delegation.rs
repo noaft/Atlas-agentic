@@ -327,7 +327,7 @@ impl Delegation {
         let task = request.task.clone();
         let allowed = request.tools.clone();
         let session_trace = crate::sessions::trace::current()
-            .map(|trace| trace.freeze())
+            .map(|trace| trace.freeze_for_readback(request.context_mode == ContextMode::Fork))
             .transpose()?;
         let view = self.manager.start_with_parent(
             &self.owner,
@@ -564,6 +564,7 @@ fn local_definition(
         conversation_title_prompt: String::new(),
         conversation_summary_prompt: None,
         memory: Default::default(),
+        event_compaction: Default::default(),
     }
 }
 pub(crate) struct CallContext<'a> {
@@ -621,8 +622,13 @@ impl RuntimeContext for FrozenContext {
         if let Some(limits) = limits {
             limits.validate()?;
         }
-        let max_output_tokens =
-            limits.map(|limits| limits.max_output_tokens.min(self.output_limit));
+        let (input_limit, output_limit) = agent.independent_token_limits()?;
+        let output_reserve = limits
+            .map(|l| l.max_output_tokens)
+            .into_iter()
+            .chain(output_limit)
+            .fold(self.output_limit, u64::min);
+        let max_output_tokens = Some(output_reserve);
         let input = crate::agents::AgentRequest {
             input: request.input,
             history: &self.history,
@@ -633,23 +639,26 @@ impl RuntimeContext for FrozenContext {
             max_output_tokens,
         };
         let estimate = agent.estimate_request_with_control(&input, interrupted)?;
+        if estimate.is_some_and(|e| input_limit.is_some_and(|max| e.tokens >= max)) {
+            return Err("Fork/task context exceeds child model input capacity".into());
+        }
         if let (Some(limits), Some(estimate)) = (limits, estimate) {
-            if estimate
-                .tokens
-                .saturating_add(max_output_tokens.unwrap_or_default())
-                >= limits.context_window
-            {
+            if estimate.tokens.saturating_add(output_reserve) >= limits.context_window {
                 return Err("Fork/task context exceeds child model capacity; choose task_only with a smaller task or a larger model".into());
             }
         }
         if let Some(estimate) = estimate {
             events(&ToolEvent::ContextStatus {
                 status: crate::runtime::context::ContextStatus {
-                    available: limits.is_some(),
+                    available: limits.is_some() || input_limit.is_some(),
                     message: "Child context checked before inference".into(),
                     estimated: estimate.estimated,
                     input_tokens: Some(estimate.tokens),
-                    max_tokens: limits.map(|l| l.context_window),
+                    max_tokens: limits
+                        .map(|l| l.context_window)
+                        .into_iter()
+                        .chain(input_limit)
+                        .min(),
                 },
             });
         }
@@ -1917,5 +1926,50 @@ mod integration_tests {
             .unwrap();
         assert!(manager.list("test-chat").unwrap().is_empty());
         assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod independent_budget_tests {
+    use super::*;
+    use crate::{
+        agents::LocalAgent,
+        models::{ModelProvider, ModelRequest, TokenEstimate},
+    };
+    struct Provider(u64);
+    impl ModelProvider for Provider {
+        fn complete(&self, _: &ModelRequest) -> Result<String, String> {
+            unreachable!()
+        }
+        fn independent_token_limits(&self) -> Result<(Option<u64>, Option<u64>), String> {
+            Ok((Some(100), Some(12)))
+        }
+        fn estimate_request(&self, _: &ModelRequest) -> Result<Option<TokenEstimate>, String> {
+            Ok(Some(TokenEstimate {
+                tokens: self.0,
+                estimated: false,
+            }))
+        }
+    }
+    fn agent(tokens: u64) -> LocalAgent {
+        let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'").unwrap();
+        LocalAgent::new(definition, Box::new(Provider(tokens)))
+    }
+    #[test]
+    fn frozen_child_enforces_independent_input_and_output_limits_without_combined_capacity() {
+        let prepare = |tokens| {
+            FrozenContext::empty(500).prepare(
+                &agent(tokens),
+                ContextPreparationRequest {
+                    input: "child task",
+                    tools: &[],
+                    images: &[],
+                    latest_usage: None,
+                },
+                &mut |_| {},
+            )
+        };
+        assert!(prepare(101).is_err(), "independent input limit was ignored");
+        assert_eq!(prepare(99).unwrap().max_output_tokens, Some(12));
     }
 }

@@ -210,6 +210,8 @@ export interface ChatState {
   stopping?: boolean;
   generating?: boolean;
   compactionFailure: CompactionFailure | null;
+  eventCompaction?: EventCompactionView | null;
+  compactionInspectionError?: string | null;
   agentCommands?: TaskDescriptor[];
   agentCatalogStatus?: "idle" | "loading" | "ready" | "error";
   agentCatalogError?: string | null;
@@ -334,4 +336,15 @@ export interface McpConnectionStatus {
   oauth: boolean;
   connected: boolean;
   error?: string;
+}
+
+export interface EventSummaryClaim {text: string; evidence: string; sources: string[]}
+export interface EventSummaryNode {
+  id: string; level: number; sourceRanges: Array<{start: number; endExclusive: number}>;
+  summary: {intent: EventSummaryClaim[]; constraints: EventSummaryClaim[]; decisions: EventSummaryClaim[]; actions: EventSummaryClaim[]; verification: EventSummaryClaim[]; unresolved: EventSummaryClaim[]; remaining: EventSummaryClaim[]; references: string[]};
+}
+export interface EventCompactionView {
+  checkpointId: string | null; roots: EventSummaryNode[]; warnings: string[];
+  lastOperationStatus?: string | null; lastOperationUsage?: Array<ModelUsage | null>;
+  inputBefore: number | null; inputAfter: number | null; targetReached: boolean | null;
 }

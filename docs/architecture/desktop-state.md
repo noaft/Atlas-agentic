@@ -33,11 +33,11 @@ Partial selections, ordinary log text, and JSON file contents stay literal.
 
 ## Built-in tasks
 
-`src/tasks/mod.rs` owns built-in task discovery and validation. Compaction is
-currently disabled: the production catalog is empty, and legacy compact endpoints
-return an explicit disabled error. Saved agent `/name task` commands retain their
+`src/tasks/mod.rs` owns built-in task discovery and validation, including the
+`conversation.compact` task. Saved agent `/name task` commands retain their
 separate native dispatch and reserved-name validation. Frontend calls continue
 through `atlas-api.ts`; do not infer task execution from text submitted to Send.
+See event compaction inspection below for depth, progress and read-only views.
 
 ## Workspace and session ownership
 
@@ -89,3 +89,16 @@ Keep native platform access narrow. Folder selection uses
 `@tauri-apps/plugin-dialog` with `dialog:allow-open`, and the fullscreen
 control uses only `core:window:allow-set-fullscreen`; do not add shell,
 process, or unrestricted filesystem permissions to the frontend.
+
+## Event compaction inspection
+
+The compact task accepts `depth: normal` (default) or `deep`. The slash task
+selects normal; the saved summary disclosure offers **Compact further** for a
+bounded deep operation. Ordinary Send still sends literal text. Busy chats reject
+manual tasks, and native ownership/workspace resolution precedes provider work.
+The summary disclosure shows validated source event ranges, structured claims,
+input before/after and checkpoint warnings without altering the raw transcript.
+`load_compaction` reads the session projection on a worker through `atlas-api.ts`.
+Inspection responses are session/generation scoped; a late background response
+cannot replace another chat's disclosure or drafts. Summary usage remains separate
+from the latest chat-model context reading.

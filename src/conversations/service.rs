@@ -85,8 +85,58 @@ impl<'a> ConversationService<'a> {
         progress: &mut dyn FnMut(super::CompactionProgress),
         cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<super::CompactionResult, String> {
-        let _ = (id, progress, cancelled);
-        Err("Conversation compaction is disabled; context comes from the complete session".into())
+        self.compact_depth_cancellable(
+            id,
+            crate::sessions::compaction::CompactionDepth::Normal,
+            progress,
+            cancelled,
+        )
+    }
+    pub fn compact_depth_cancellable(
+        &self,
+        id: &ConversationId,
+        depth: crate::sessions::compaction::CompactionDepth,
+        progress: &mut dyn FnMut(super::CompactionProgress),
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<super::CompactionResult, String> {
+        let _lease = self.store.acquire_execution(id)?;
+        let config = crate::observability::ObservabilityConfig::load()?.session;
+        let first = config.at(self.store.load(id)?.metadata.created_at);
+        let sessions = crate::sessions::SessionStore::new(self.store.data_root(), config)?;
+        let journal = self.store.stage_session(&sessions, Some(id), None, first)?;
+        let agent = self.runtime.default_agent()?;
+        let tools = self.runtime.tool_definitions();
+        let policy = agent.event_compaction_policy();
+        let stop = || {
+            cancelled
+                .into_iter()
+                .chain(self.cancelled)
+                .any(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let result = crate::sessions::compaction::operate(
+            &mut crate::sessions::compaction::Operation {
+                journal: &journal,
+                agent,
+                request: crate::runtime::context::ContextPreparationRequest {
+                    input: "",
+                    tools: &tools,
+                    images: &[],
+                    latest_usage: None,
+                },
+                turn: None,
+                native_envelope: false,
+                depth,
+                policy: &policy,
+                retry: &self.runtime.model_retry_policy,
+                interrupted: &stop,
+                progress,
+            },
+            &mut Default::default(),
+        )?;
+        Ok(super::CompactionResult {
+            memory: None,
+            message: result.message,
+        })
     }
 
     pub fn ask(
@@ -369,7 +419,7 @@ impl<'a> ConversationService<'a> {
         let _ = (new_workspace, requested_permission_mode, self.history_limit);
         // The session, including unfinished attempts, is the only context source.
         // Excluding the current turn avoids duplicating the prompt/continuation.
-        let history = journal.model_history(Some(turn))?;
+
         let metadata = journal.conversation()?.metadata;
         let permission_mode = metadata.permission_mode.unwrap_or(PermissionMode::Ask);
         journal.record(
@@ -378,7 +428,7 @@ impl<'a> ConversationService<'a> {
             serde_json::json!({
                 "workspacePath":metadata.workspace_path,
                 "permissionMode":permission_mode,"model":agent.model_name(),"agent":agent.name(),
-                "historyMode":"session",
+                "historyMode":"session","projectionPolicyVersion":1,
                 "applicationVersion":env!("CARGO_PKG_VERSION")
             }),
         )?;
@@ -440,21 +490,19 @@ impl<'a> ConversationService<'a> {
             (callbacks.on_tool_event)(event);
         };
         let activity_started_at = Instant::now();
-        let mut static_context = crate::runtime::context::StaticContext {
-            history: &history,
-            activity_context: None,
-        };
-        let context: &mut dyn crate::runtime::context::RuntimeContext = &mut static_context;
-        let mut context = crate::runtime::context::CancellableContext {
-            inner: context,
-            cancelled: self.cancelled,
-        };
         let mut context = crate::sessions::context::SessionContext {
-            inner: &mut context,
+            native_envelope: false,
+            frozen_metadata: None,
+            frozen_cursor: Default::default(),
+            cancelled: self.cancelled,
             journal,
             turn,
             conversation_id: id,
             delivery_failed: &delivery_failed,
+            retry: &self.runtime.model_retry_policy,
+            selected_input: None,
+            manifest: Default::default(),
+            compaction: Default::default(),
         };
         let answer = self.runtime.ask_stream_with_managed_context(
             prompt,

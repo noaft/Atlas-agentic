@@ -154,6 +154,12 @@ impl ConversationStore {
         )
     }
 
+    pub fn compaction_view(
+        &self,
+        id: &ConversationId,
+    ) -> Result<crate::sessions::compaction::CompactionView, String> {
+        self.sessions()?.compaction_view(id)
+    }
     fn sessions(&self) -> Result<SessionStore, String> {
         SessionStore::new(
             &self.root,

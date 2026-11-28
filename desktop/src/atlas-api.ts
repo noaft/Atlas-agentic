@@ -30,6 +30,7 @@ export interface AtlasApi extends SkillsApi, McpOnboardingApi, ProcessesApi, Age
   cancelMcpConnection(server: string): Promise<void>;
   listAgentCommands?(context: {conversationId: string | null; workspacePath: string | null}): Promise<AgentCommand[]>;
   listTasks(): Promise<TaskDescriptor[]>;
+  loadCompaction?(id: string): Promise<import("./types").EventCompactionView>;
   runTask(taskId: string, args: Record<string, unknown>, conversationId: string | null, onEvent: (event: ChatEvent) => void): Promise<TaskResult>;
   cancelCompaction(id: string): Promise<void>;
   compactConversation(id: string, onEvent: (event: ChatEvent) => void): Promise<import("./types").CompactionResult>;
@@ -105,6 +106,7 @@ export function createTauriAtlasApi(): AtlasApi {
     disconnectMcpServer: (server) => invoke<void>("disconnect_mcp_server", { server }),
     cancelMcpConnection: (server) => invoke<void>("cancel_mcp_connection", { server }),
     listAgentCommands: (context) => invoke<AgentCommand[]>("list_agent_commands", {context}),
+    loadCompaction: id => invoke<import("./types").EventCompactionView>("load_compaction", {id}),
     listTasks: () => invoke<TaskDescriptor[]>("list_tasks"),
     runTask: (taskId, args, conversationId, onEvent) => {
       const channel = new Channel<ChatEvent>(onEvent);

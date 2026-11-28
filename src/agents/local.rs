@@ -50,6 +50,9 @@ impl Agent for LocalAgent {
         self.model.is_response_repairable(error)
     }
 
+    fn event_compaction_policy(&self) -> crate::sessions::compaction::EventCompactionPolicy {
+        self.definition.event_compaction.clone()
+    }
     fn memory_policy(&self) -> Option<&crate::conversations::ContextPolicy> {
         self.definition
             .memory
@@ -61,6 +64,9 @@ impl Agent for LocalAgent {
     }
     fn model_name(&self) -> &str {
         self.model.model_name().unwrap_or(&self.definition.model)
+    }
+    fn independent_token_limits(&self) -> Result<(Option<u64>, Option<u64>), String> {
+        self.model.independent_token_limits()
     }
     fn model_limits(&self) -> Result<Option<crate::models::ModelLimits>, String> {
         self.model.model_limits()
@@ -317,6 +323,7 @@ pub struct LocalAgentDefinition {
     pub conversation_title_prompt: String,
     pub conversation_summary_prompt: Option<String>,
     pub memory: crate::conversations::ContextPolicy,
+    pub event_compaction: crate::sessions::compaction::EventCompactionPolicy,
 }
 
 impl LocalAgentDefinition {
@@ -348,6 +355,7 @@ struct RawLocalAgentDefinition {
     conversation_title_prompt: Option<String>,
     conversation_summary_prompt: Option<String>,
     memory: Option<crate::conversations::ContextPolicy>,
+    event_compaction: Option<toml::Table>,
 }
 
 impl RawLocalAgentDefinition {
@@ -362,7 +370,12 @@ impl RawLocalAgentDefinition {
         {
             return Err("Memory-enabled agent needs conversation_summary_prompt".into());
         }
+        let event_compaction = crate::sessions::compaction::EventCompactionPolicy::with_overrides(
+            self.event_compaction,
+        )?;
+        event_compaction.validate()?;
         Ok(LocalAgentDefinition {
+            event_compaction,
             memory,
             conversation_summary_prompt: self.conversation_summary_prompt,
             name: required_field(self.name, "name")?,

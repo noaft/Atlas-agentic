@@ -16,12 +16,35 @@ use crate::{
 
 #[derive(Serialize)]
 struct ToolExecutionRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_item_id: Option<String>,
     tool: String,
     args: serde_json::Value,
     success: bool,
     output: String,
 }
 
+impl ToolExecutionRecord {
+    fn selected(
+        mut self,
+        sequence: u32,
+        context: &dyn context::RuntimeContext,
+        native_execution: bool,
+    ) -> Result<Self, String> {
+        if let Some((id, output)) = context.canonical_evidence(
+            sequence,
+            &self.tool,
+            &self.args,
+            self.success,
+            &self.output,
+            native_execution,
+        )? {
+            self.source_item_id = Some(id);
+            self.output = output;
+        }
+        Ok(self)
+    }
+}
 #[derive(Serialize)]
 struct ToolContinuation<'a> {
     #[serde(rename = "type")]
@@ -43,7 +66,7 @@ struct ProtocolRepair<'a> {
 }
 
 pub struct Runtime {
-    model_retry_policy: crate::models::RetryPolicy,
+    pub(crate) model_retry_policy: crate::models::RetryPolicy,
     agents: AgentRegistry,
     pub(crate) direct_agent: Option<crate::direct_agent::DirectCommand>,
     tools: ToolRegistry,
@@ -331,6 +354,9 @@ impl Runtime {
         let mut protocol_repairs = 0_usize;
         let mut repair_input: Option<String> = None;
         let mut model_retries = 0_usize;
+        let mut inference_snapshot: Option<(context::PreparedContext, String)> = None;
+        let mut repair_base: Option<String> = None;
+        let mut native_input = false;
         let allow_plain_final = tool_definitions.is_empty();
         let mut first_model_request = true;
         let mut latest_usage = None;
@@ -345,11 +371,15 @@ impl Runtime {
         loop {
             self.check_turn()?;
             if self.drain_user_inputs(on_tool_event) {
+                model_retries = 0;
                 protocol_repairs = 0;
+                inference_snapshot = None;
+                repair_base = None;
+                repair_input = None;
             }
             context.check_cancelled()?;
             self.execution_scope.check_open()?;
-            if protocol_repairs == 0 {
+            if protocol_repairs == 0 && model_retries == 0 {
                 if wakeup_batch.is_none() {
                     wakeup_batch = self.execution_scope.claim()?;
                 }
@@ -390,6 +420,7 @@ impl Runtime {
                     || wakeup_batch.is_some()
                     || control_result.is_some()
                 {
+                    native_input = true;
                     pending_request = wakeup::continuation(
                         prompt,
                         &tool_results,
@@ -404,6 +435,7 @@ impl Runtime {
                 control.check()?;
             }
             if !self.applied_user_inputs().is_empty() {
+                native_input = true;
                 let continuation = if protocol_repairs > 0 {
                     repair_input.as_ref().unwrap_or(&pending_request).clone()
                 } else {
@@ -426,31 +458,60 @@ impl Runtime {
             });
             first_model_request = false;
             let mut final_stream = FinalContentStream::new(allow_plain_final);
-            let prepared = context.prepare_with_control(
-                agent,
-                context::ContextPreparationRequest {
-                    input: &input,
-                    tools: &tool_definitions,
-                    images: &latest_images,
-                    latest_usage: latest_usage.as_ref(),
-                },
-                on_tool_event,
-                &|| {
-                    self.check_turn().is_err()
-                        || self
-                            .run_control
-                            .as_ref()
-                            .is_some_and(|control| control.check().is_err())
-                        || self
-                            .turn_control
-                            .as_ref()
-                            .is_some_and(|control| control.has_pending())
-                },
-            );
+            let from_snapshot = inference_snapshot.is_some();
+            let prepared = if let Some((frozen, selected)) = &inference_snapshot {
+                context.preflight_frozen_with_control(
+                    agent,
+                    &context::ContextPreparationRequest {
+                        input: selected,
+                        tools: &tool_definitions,
+                        images: &latest_images,
+                        latest_usage: latest_usage.as_ref(),
+                    },
+                    frozen.clone(),
+                    on_tool_event,
+                    &|| {
+                        context.check_cancelled().is_err()
+                            || self.check_turn().is_err()
+                            || self
+                                .run_control
+                                .as_ref()
+                                .is_some_and(|c| c.check().is_err())
+                            || self.turn_control.as_ref().is_some_and(|c| c.has_pending())
+                    },
+                )
+            } else {
+                context.set_native_envelope(native_input);
+                context.prepare_with_control(
+                    agent,
+                    context::ContextPreparationRequest {
+                        input: &input,
+                        tools: &tool_definitions,
+                        images: &latest_images,
+                        latest_usage: latest_usage.as_ref(),
+                    },
+                    on_tool_event,
+                    &|| {
+                        self.check_turn().is_err()
+                            || self
+                                .run_control
+                                .as_ref()
+                                .is_some_and(|control| control.check().is_err())
+                            || self
+                                .turn_control
+                                .as_ref()
+                                .is_some_and(|control| control.has_pending())
+                    },
+                )
+            };
             self.check_turn()?;
             context.check_cancelled()?;
             if self.drain_user_inputs(on_tool_event) {
+                model_retries = 0;
                 protocol_repairs = 0;
+                inference_snapshot = None;
+                repair_base = None;
+                repair_input = None;
                 continue;
             }
             let prepared = match prepared {
@@ -485,7 +546,11 @@ impl Runtime {
             self.check_turn()?;
             context.check_cancelled()?;
             if self.drain_user_inputs(on_tool_event) {
+                model_retries = 0;
                 protocol_repairs = 0;
+                inference_snapshot = None;
+                repair_base = None;
+                repair_input = None;
                 continue;
             }
             let call_id = uuid::Uuid::new_v4().to_string();
@@ -496,9 +561,22 @@ impl Runtime {
             }
             context.check_cancelled()?;
             self.check_turn()?;
+            if inference_snapshot.is_none() {
+                let selected = context.prepared_input().unwrap_or(&input).to_owned();
+                repair_base = Some(selected.clone());
+                inference_snapshot = Some((prepared.clone(), selected));
+            }
+            let actual_input = inference_snapshot
+                .as_ref()
+                .expect("prepared snapshot")
+                .1
+                .clone();
+            if from_snapshot {
+                context.record_frozen_prepared(&actual_input)?;
+            }
             let response_result = agent.process_request_with_control(
                 &crate::agents::AgentRequest {
-                    input: &input,
+                    input: &actual_input,
                     history: &prepared.history,
                     memory_blocks: &prepared.memory_blocks,
                     tools: &tool_definitions,
@@ -563,7 +641,11 @@ impl Runtime {
                 if !final_stream.emitted_content.is_empty() {
                     on_tool_event(&ToolEvent::ResponseReset);
                 }
+                model_retries = 0;
                 protocol_repairs = 0;
+                inference_snapshot = None;
+                repair_base = None;
+                repair_input = None;
                 continue;
             }
             let (response, response_error) = match response_result {
@@ -614,12 +696,14 @@ impl Runtime {
                     }
                     protocol_repairs = protocol_repairs.saturating_add(1);
                     input = render_protocol_repair(
-                        &pending_request,
+                        repair_base.as_deref().unwrap_or(&actual_input),
                         &response,
                         &error,
                         protocol_repairs,
                     )?;
                     repair_input = Some(input.clone());
+                    native_input = true;
+                    inference_snapshot = Some((prepared.clone(), input.clone()));
                     crate::diagnostics::event(
                         "INFO",
                         "protocol.repair",
@@ -635,8 +719,15 @@ impl Runtime {
             context.record_step("response_accepted", serde_json::json!({"callId":call_id}))?;
             model_retries = 0;
             protocol_repairs = 0;
+            inference_snapshot = None;
+            repair_base = None;
+            repair_input = None;
             if let Some(batch) = wakeup_batch.take() {
                 self.execution_scope.ack(&batch.batch_id)?;
+                context.record_step(
+                    "wakeup_acknowledged",
+                    serde_json::json!({"batchId":batch.batch_id}),
+                )?;
             }
             control_result = None;
             let output = match output {
@@ -768,12 +859,16 @@ impl Runtime {
                     });
                     if !is_wait {
                         let value = control_result.take().unwrap_or(serde_json::Value::Null);
-                        tool_results.push(ToolExecutionRecord {
-                            tool: name.into(),
-                            args: control_args,
-                            success,
-                            output: value.to_string(),
-                        });
+                        tool_results.push(
+                            ToolExecutionRecord {
+                                source_item_id: None,
+                                tool: name.into(),
+                                args: control_args,
+                                success,
+                                output: value.to_string(),
+                            }
+                            .selected(sequence, context, true)?,
+                        );
                         let mut bytes = 0;
                         for record in tool_results
                             .iter_mut()
@@ -883,12 +978,17 @@ impl Runtime {
                                 summary: format!("{tool} failed"),
                                 details: Some(sanitize_result(&error)),
                             });
-                            tool_results.push(ToolExecutionRecord {
-                                tool,
-                                args,
-                                success: false,
-                                output: error,
-                            });
+                            tool_results.push(
+                                ToolExecutionRecord {
+                                    source_item_id: None,
+                                    tool,
+                                    args,
+                                    success: false,
+                                    output: error,
+                                }
+                                .selected(sequence, context, false)?,
+                            );
+                            native_input = true;
                             pending_request = render_tool_continuation(prompt, &tool_results)?;
                             input.clone_from(&pending_request);
                             continue;
@@ -932,12 +1032,17 @@ impl Runtime {
                                 tool: tool.clone(),
                                 summary: format!("{tool} was denied"),
                             });
-                            tool_results.push(ToolExecutionRecord {
-                                tool: tool.clone(),
-                                args,
-                                success: false,
-                                output: format!("Tool {tool} was denied by the user."),
-                            });
+                            tool_results.push(
+                                ToolExecutionRecord {
+                                    source_item_id: None,
+                                    tool: tool.clone(),
+                                    args,
+                                    success: false,
+                                    output: format!("Tool {tool} was denied by the user."),
+                                }
+                                .selected(sequence, context, false)?,
+                            );
+                            native_input = true;
                             pending_request = render_tool_continuation(prompt, &tool_results)?;
                             input.clone_from(&pending_request);
                             continue;
@@ -1002,7 +1107,7 @@ impl Runtime {
                                                 &args,
                                                 crate::delegation::CallContext {
                                                     prepared: &prepared,
-                                                    parent_input: &pending_request,
+                                                    parent_input: &actual_input,
                                                     available_tools: &tool_definitions,
                                                     permission_mode,
                                                     authorizer,
@@ -1041,13 +1146,17 @@ impl Runtime {
                                 }
                                 owned_executions
                                     .insert(info.execution_id.clone(), (sequence, tool.clone()));
-                                tool_results.push(ToolExecutionRecord {
-                                    tool,
-                                    args,
-                                    success: true,
-                                    output: serde_json::to_string(&info)
-                                        .map_err(|_| "Could not encode tool execution")?,
-                                });
+                                tool_results.push(
+                                    ToolExecutionRecord {
+                                        source_item_id: None,
+                                        tool,
+                                        args,
+                                        success: true,
+                                        output: serde_json::to_string(&info)
+                                            .map_err(|_| "Could not encode tool execution")?,
+                                    }
+                                    .selected(sequence, context, true)?,
+                                );
                                 if policy.mode == crate::executions::protocol::WakeupMode::Hard {
                                     wakeup_batch = self.wait_scheduled_executions(
                                         &[info.execution_id],
@@ -1065,12 +1174,16 @@ impl Runtime {
                                     summary: format!("{tool} failed"),
                                     details: Some(sanitize_result(&error)),
                                 });
-                                tool_results.push(ToolExecutionRecord {
-                                    tool,
-                                    args,
-                                    success: false,
-                                    output: error,
-                                });
+                                tool_results.push(
+                                    ToolExecutionRecord {
+                                        source_item_id: None,
+                                        tool,
+                                        args,
+                                        success: false,
+                                        output: error,
+                                    }
+                                    .selected(sequence, context, false)?,
+                                );
                             }
                         }
                         continue;
@@ -1084,7 +1197,7 @@ impl Runtime {
                                     &args,
                                     crate::delegation::CallContext {
                                         prepared: &prepared,
-                                        parent_input: &pending_request,
+                                        parent_input: &actual_input,
                                         available_tools: &tool_definitions,
                                         permission_mode,
                                         authorizer,
@@ -1156,12 +1269,17 @@ impl Runtime {
                         },
                         details: (tool != "capture_screen").then(|| sanitize_result(&output)),
                     });
-                    tool_results.push(ToolExecutionRecord {
-                        tool,
-                        args,
-                        success,
-                        output,
-                    });
+                    tool_results.push(
+                        ToolExecutionRecord {
+                            source_item_id: None,
+                            tool,
+                            args,
+                            success,
+                            output,
+                        }
+                        .selected(sequence, context, false)?,
+                    );
+                    native_input = true;
                     pending_request = render_tool_continuation(prompt, &tool_results)?;
                     input.clone_from(&pending_request);
                 }

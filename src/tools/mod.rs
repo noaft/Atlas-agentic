@@ -28,6 +28,7 @@ mod pwd;
 mod read_file;
 mod ripgrep;
 mod search_files;
+mod session_events;
 mod workspace_path;
 
 pub use apply_patch::ApplyPatchTool;
@@ -68,6 +69,7 @@ pub use pwd::PwdTool;
 pub use read_file::ReadFileTool;
 pub use ripgrep::RipgrepTool;
 pub use search_files::SearchFilesTool;
+pub use session_events::ReadSessionEventsTool;
 
 use std::{any::Any, collections::HashMap};
 

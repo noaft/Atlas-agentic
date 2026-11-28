@@ -57,7 +57,7 @@ const initialState = (): ChatState => ({
   agentCommands: [], agentCatalogStatus: "idle", agentCatalogError: null, directAgent: null,
   queuedInputs: [], queuePaused: false, stopping: false, generating: false,
   tasks: [], taskCatalogStatus: "idle", taskCatalogError: null,
-  compactionFailure: null, memory: null, compactionProgress: null, contextStatus: null, compactionMessage: null,
+  eventCompaction: null, compactionInspectionError: null, compactionFailure: null, memory: null, compactionProgress: null, contextStatus: null, compactionMessage: null,
   activeSessionId: "local-1",
   sessions: [],
   conversations: [],
@@ -155,7 +155,7 @@ const withConfiguredModel = (models: ModelInfo[], configured: string): ModelInfo
 
 const sessionKeys = [
   "directAgent", "queuedInputs", "queuePaused", "stopping", "generating",
-  "compactionFailure", "memory", "compactionProgress", "contextStatus", "compactionMessage",
+  "eventCompaction", "compactionInspectionError", "compactionFailure", "memory", "compactionProgress", "contextStatus", "compactionMessage",
   "activeConversationId", "messages", "historyLoaded", "contextUsage", "draftText", "status", "errorMessage",
   "activeWorkspace", "workspaceBusy", "activePermissionMode", "permissionBusy",
   "pendingApproval", "toolActivity",
@@ -435,9 +435,25 @@ export class ChatStore {
         activePermissionMode: conversation.metadata.permissionMode ?? "ask",
         messages: displaySavedMessages(conversation), historyLoaded: true, status: "idle", errorMessage: null,
       });
+      const chat=this.chats.get(sessionId)!;
+      void this.refreshEventCompaction(sessionId,chat.generation,id);
     } catch (error) {
       if (token !== this.selectionToken) return;
       this.updateSession(sessionId, { status: "error", errorMessage: errorMessage(error) });
+    }
+  }
+
+  private async refreshEventCompaction(owner: string, generation: number, id: string): Promise<void> {
+    if (!this.api.loadCompaction) return;
+    try {
+      const view=await this.api.loadCompaction(id);
+      const chat=this.chats.get(owner);
+      if(!chat || chat.generation!==generation || chat.state.activeConversationId!==id)return;
+      this.updateSession(owner,{eventCompaction:view,compactionInspectionError:null});
+    } catch(error) {
+      const chat=this.chats.get(owner);
+      if(!chat || chat.generation!==generation || chat.state.activeConversationId!==id)return;
+      this.updateSession(owner,{compactionInspectionError:errorMessage(error)});
     }
   }
 
@@ -665,6 +681,7 @@ export class ChatStore {
         pendingApproval: null,
         toolActivity: [],
       });
+      void this.refreshEventCompaction(owner,generation,completed.metadata.id);
       this.finishSteering(owner);
       if (owner === this.state.activeSessionId) void this.retryAgentCommands();
       this.drainQueue(owner);
@@ -838,6 +855,7 @@ export class ChatStore {
       if (generation !== chat.generation) return;
       if (result.taskId !== task.id) throw new Error("Task returned an unexpected result.");
       this.applyTaskResult(owner, result);
+      if(chat.state.activeConversationId)void this.refreshEventCompaction(owner,generation,chat.state.activeConversationId);
       this.drainQueue(owner);
     } catch (error) {
       if (generation !== chat.generation) return;

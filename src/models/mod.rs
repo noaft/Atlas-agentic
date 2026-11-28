@@ -93,6 +93,10 @@ pub trait ModelProvider {
     fn model_name(&self) -> Option<&str> {
         None
     }
+    /// Independent input and output maxima, when the provider publishes them.
+    fn independent_token_limits(&self) -> Result<(Option<u64>, Option<u64>), String> {
+        Ok((None, None))
+    }
     fn model_limits(&self) -> Result<Option<ModelLimits>, String> {
         Ok(None)
     }

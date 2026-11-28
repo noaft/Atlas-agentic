@@ -151,6 +151,19 @@ impl SessionStore {
             preferred
         })
     }
+    pub fn compaction_view(
+        &self,
+        id: &ConversationId,
+    ) -> Result<super::compaction::CompactionView, String> {
+        let path = self.find(id)?.ok_or("Saved session not found")?;
+        let doc = self.read_path(&path, id)?;
+        let items = super::compaction::items(
+            &doc.events,
+            doc.metadata.active_turn.as_deref(),
+            &Default::default(),
+        )?;
+        Ok(super::compaction::Frontier::load(&doc.events, &items).view)
+    }
     pub fn find(&self, id: &ConversationId) -> Result<Option<PathBuf>, String> {
         Ok(self
             .paths()?

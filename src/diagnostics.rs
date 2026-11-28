@@ -258,6 +258,9 @@ fn protocol_reason(detail: &str) -> String {
 }
 
 fn sanitize_fields(value: &mut Value, secrets: &[String], max_chars: usize) {
+    sanitize_nested(value, secrets, max_chars, false)
+}
+fn sanitize_nested(value: &mut Value, secrets: &[String], max_chars: usize, usage: bool) {
     match value {
         Value::String(text) => {
             for secret in secrets {
@@ -282,6 +285,12 @@ fn sanitize_fields(value: &mut Value, secrets: &[String], max_chars: usize) {
         Value::Object(fields) => {
             for (key, value) in fields {
                 let key = key.to_ascii_lowercase();
+                if usage
+                    && value.is_u64()
+                    && matches!(key.as_str(), "inputtokens" | "outputtokens" | "totaltokens")
+                {
+                    continue;
+                }
                 if ["key", "token", "secret", "password", "authorization"]
                     .iter()
                     .any(|part| key.contains(part))
@@ -315,13 +324,13 @@ fn sanitize_fields(value: &mut Value, secrets: &[String], max_chars: usize) {
                             }
                         }
                     }
-                    sanitize_fields(value, secrets, max_chars);
+                    sanitize_nested(value, secrets, max_chars, key == "usage");
                 }
             }
         }
         Value::Array(values) => {
             for value in values {
-                sanitize_fields(value, secrets, max_chars);
+                sanitize_nested(value, secrets, max_chars, usage);
             }
         }
         _ => {}
@@ -540,6 +549,17 @@ mod tests {
         assert!(!root.path().join("atlas.2.jsonl").exists());
     }
 
+    #[test]
+    fn validated_usage_counters_remain_numeric_and_token_strings_remain_private() {
+        let mut fields = serde_json::json!({"usage":{"inputTokens":12,"outputTokens":3,"totalTokens":15},"accessToken":"sensitive","inputTokens":"secret string","token":123});
+        sanitize_fields(&mut fields, &[], 128);
+        assert_eq!(fields["usage"]["inputTokens"], 12);
+        assert_eq!(fields["usage"]["outputTokens"], 3);
+        assert_eq!(fields["usage"]["totalTokens"], 15);
+        for key in ["accessToken", "inputTokens", "token"] {
+            assert_eq!(fields[key], "[redacted]");
+        }
+    }
     #[test]
     fn artifact_redaction_preserves_utf8_offsets_and_line_breaks_without_logging() {
         let secret = "artifact-credential-ế";

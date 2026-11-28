@@ -67,3 +67,6 @@ summary_max_tokens = 2048
 output_reserve_tokens = 4096
 max_reduction_passes = 4
 max_summary_requests = 24
+
+[event_compaction]
+auto_enabled = false

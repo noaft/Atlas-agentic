@@ -79,3 +79,32 @@ Linux development/runtime environments need `libxcb`, `libxrandr`, and `dbus`
 Building the OAuth credential-store integration also requires `libdbus-1-dev`
 and `pkg-config` on Debian/Ubuntu; runtime sign-in requires an unlocked desktop
 Secret Service session.
+
+## Historical session evidence
+
+`read_session_events` reads only persisted evidence of the current native session;
+it accepts no owner ID or path. It is an ordinary tracked ReadOnly tool and must
+be explicitly granted to a child. Authorization freezes its owner-filtered read
+snapshot for the execution worker, which does not inherit thread-local authority.
+
+Arguments use `startSequence`, `endSequenceExclusive`, an optional returned
+`cursor`, and `maxChars` (1–16000, default16000). Each page contains one event's
+bounded JSON-text fragment, source sequence/kind/turn/run, original truncation
+marker and UTF-8 byte positions. Reassemble pages before parsing the event data;
+`completeEvent` distinguishes a complete object from a fragment. A cursor is
+bound to the native session/grant and range. Missing, expired or ungranted ranges
+return an explicit unavailable marker. Reads never execute or replay actions.
+
+A fork child can read only parent source fields explicitly included in its frozen
+context manifest, plus its own run and descendants. Part grants return a map of
+JSON pointers and a `withheld` marker, excluding other fields of the same event.
+A task-only child receives no parent read grant. Nested forks intersect source
+references with their parent's existing grants. Later parent events and siblings
+remain inaccessible; granting the tool does not broaden that evidence scope.
+
+Readback uses an incremental in-memory run-parent index and borrows the journal
+under a short lock. Authorization projects at most the requested event and one
+lookahead for pagination, rather than cloning/serializing the entire journal.
+Partly unavailable ranges include bounded `unavailableRanges` markers without
+revealing withheld event kinds or content. Omission markers and mismatched
+selected-output digests never grant access to the underlying parent output.

@@ -9,6 +9,19 @@ use crate::conversations::{
 };
 
 pub const COMPACT_TASK_ID: &str = "conversation.compact";
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct CompactArguments {
+    #[serde(default)]
+    depth: crate::sessions::compaction::CompactionDepth,
+}
+fn compact_arguments(value: &Value) -> Result<CompactArguments, String> {
+    if !value.is_object() {
+        return Err("Invalid compact arguments: expected an object".into());
+    }
+    serde_json::from_value(value.clone())
+        .map_err(|_| "Invalid compact arguments: expected depth normal or deep".into())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,7 +88,14 @@ impl TaskRegistry {
     }
 
     pub fn builtins() -> Self {
-        Self::new(vec![]).expect("empty built-in task registry is valid")
+        Self::new(vec![TaskDefinition {
+            descriptor:TaskDescriptor {
+                id:COMPACT_TASK_ID.into(),command:"compact".into(),title:"Compact context".into(),
+                description:"Summarize settled context while preserving recent messages and unfinished work.".into(),
+                argument_schema:serde_json::json!({"type":"object","additionalProperties":false,"properties":{"depth":{"type":"string","enum":["normal","deep"],"default":"normal"}}}),
+                requires_conversation:true,requires_model:true,cancellable:true
+            }, handler:TaskHandler::Compact
+        }]).expect("valid built-in tasks")
     }
 
     /// Retired built-ins stay reserved so existing /name dispatch is unambiguous.
@@ -102,13 +122,7 @@ impl TaskRegistry {
             .ok_or_else(|| format!("Unknown task: {}", request.task_id))?;
         match definition.handler {
             TaskHandler::Compact => {
-                if !request
-                    .arguments
-                    .as_object()
-                    .is_some_and(|args| args.is_empty())
-                {
-                    return Err("Invalid task arguments: expected an empty object".into());
-                }
+                compact_arguments(&request.arguments)?;
             }
         }
         if definition.descriptor.requires_conversation && request.conversation_id.is_none() {
@@ -126,11 +140,12 @@ impl TaskRegistry {
     ) -> Result<TaskResult, String> {
         let outcome = match self.validate(&request)? {
             TaskHandler::Compact => TaskOutcome::Compaction(
-                service.compact_cancellable(
+                service.compact_depth_cancellable(
                     request
                         .conversation_id
                         .as_ref()
                         .ok_or("Start a saved conversation first")?,
+                    compact_arguments(&request.arguments)?.depth,
                     on_progress,
                     cancelled,
                 )?,

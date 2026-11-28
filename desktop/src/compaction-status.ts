@@ -42,8 +42,8 @@ export function createCompactionStatus(onCancel: () => void, onRetry: () => void
       summary.className = "compaction-summary";
       summary.setAttribute("role", input.failure ? "alert" : "status");
       const subtitle = document.createElement("p");
-      subtitle.textContent = input.failure ? "History unchanged · Saved memory retained" : input.progress
-        ? "Summarizing older messages while keeping recent context available."
+      subtitle.textContent = input.failure ? "History unchanged · Last context checkpoint retained" : input.progress
+        ? "Summarizing settled events while preserving recent messages and unfinished work."
         : input.message;
       summary.append(title, subtitle);
       const actions = document.createElement("div"); actions.className = "compaction-actions";
@@ -54,10 +54,10 @@ export function createCompactionStatus(onCancel: () => void, onRetry: () => void
         const label = document.createElement("p"); label.className = "compaction-progress-label";
         if (totalBlocks > 0) {
           progress.max = totalBlocks; progress.value = completedBlocks;
-          label.textContent = completedBlocks >= totalBlocks ? "Saving memory…" : `Block ${completedBlocks + 1} of ${totalBlocks}`;
+          label.textContent = completedBlocks >= totalBlocks ? "Saving context…" : `Block ${completedBlocks + 1} of ${totalBlocks}`;
           const blocks = document.createElement("ol"); blocks.className = "compaction-blocks";
-          // The memory policy publishes at most three blocks.
-          for (let index = 0; index < Math.min(totalBlocks, 3); index++) {
+          // A bounded operation reports at most four summary jobs.
+          for (let index = 0; index < Math.min(totalBlocks, 4); index++) {
             const block = document.createElement("li");
             const phase = index < completedBlocks ? "complete" : index === completedBlocks ? "active" : "waiting";
             block.dataset.blockState = phase;

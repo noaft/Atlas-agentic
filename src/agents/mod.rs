@@ -23,6 +23,9 @@ pub trait Agent {
         false
     }
 
+    fn event_compaction_policy(&self) -> crate::sessions::compaction::EventCompactionPolicy {
+        Default::default()
+    }
     fn memory_policy(&self) -> Option<&crate::conversations::ContextPolicy> {
         None
     }
@@ -31,6 +34,10 @@ pub trait Agent {
     }
     fn model_name(&self) -> &str {
         self.name()
+    }
+    /// Independent input and output maxima, when the provider publishes them.
+    fn independent_token_limits(&self) -> Result<(Option<u64>, Option<u64>), String> {
+        Ok((None, None))
     }
     fn model_limits(&self) -> Result<Option<crate::models::ModelLimits>, String> {
         Ok(None)

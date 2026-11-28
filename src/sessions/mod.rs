@@ -1,9 +1,11 @@
 //! Dated session documents own chat metadata and the ordered journal.
+pub mod compaction;
 pub(crate) mod context;
 mod events;
 mod io;
 mod legacy;
 mod projection;
+pub(crate) mod readback;
 mod store;
 pub(crate) mod trace;
 mod writer;
@@ -32,9 +34,22 @@ pub struct SessionMetadata {
     pub first_sent_at: DateTime<FixedOffset>,
     pub last_sequence: u64,
     pub active_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance_operation: Option<String>,
     #[serde(default)]
     pub last_finished_turn: Option<String>,
     pub context_cursor: ContextCursor,
+}
+impl SessionMetadata {
+    pub(crate) fn authority_fingerprint(&self) -> String {
+        compaction::digest(&(
+            &self.id,
+            &self.active_turn,
+            self.conversation
+                .as_ref()
+                .map(|m| (&m.workspace_path, m.permission_mode)),
+        ))
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
