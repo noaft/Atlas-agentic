@@ -1,6 +1,6 @@
 use atlas_agentic::{
-    agents::LocalAgentDefinition,
-    models::{provider_from_definition_with_settings, ModelRequest},
+    agents::{Agent, LocalAgent, LocalAgentDefinition},
+    models::{provider_from_definition_with_settings, ModelProvider, ModelRequest, SummaryRequest},
     settings::AtlasSettings,
 };
 use serde_json::json;
@@ -30,6 +30,37 @@ fn request() -> ModelRequest<'static> {
 }
 #[test]
 fn interruption_closes_silent_inference_before_headers_or_next_token() {
+    check_stalled_requests("text/event-stream", |_, model, interrupted| {
+        let mut output = String::new();
+        let result =
+            model.stream_with_control(&request(), &mut |text| output.push_str(text), interrupted);
+        assert!(output.is_empty());
+        assert!(result.is_err());
+    });
+}
+
+#[test]
+fn interruption_closes_summary_request_before_headers_or_during_response_body() {
+    check_stalled_requests("application/json", |definition, model, interrupted| {
+        let agent = LocalAgent::new(definition, model);
+        let request = SummaryRequest {
+            system_prompt: "Summarize",
+            content: "Historical evidence",
+            max_output_tokens: 32,
+        };
+        let error = agent
+            .summarize_with_control(&request, interrupted)
+            .err()
+            .expect("summary interrupted");
+        assert!(error.contains("interrupted"), "{error}");
+        assert!(!agent.is_retryable_error(&error));
+    });
+}
+
+fn check_stalled_requests(
+    content_type: &'static str,
+    call: impl Fn(LocalAgentDefinition, Box<dyn ModelProvider>, &dyn Fn() -> bool),
+) {
     for provider in [
         "deepseek",
         "openai",
@@ -62,7 +93,7 @@ fn interruption_closes_silent_inference_before_headers_or_next_token() {
                 reader.read_exact(&mut vec![0; length]).unwrap();
                 drop(reader);
                 if headers {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n").unwrap();
                     socket.flush().unwrap();
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -81,15 +112,9 @@ fn interruption_closes_silent_inference_before_headers_or_next_token() {
             let definition = LocalAgentDefinition::from_toml(&format!("name='test'\ndisplay_name='Test'\nmodel_provider='{provider}'\nmodel='alias'\nsystem_prompt='System'\nconversation_title_prompt='Title'\n")).unwrap();
             let model = provider_from_definition_with_settings(&definition, &effective).unwrap();
             let started = Instant::now();
-            let mut output = String::new();
-            let result =
-                model.stream_with_control(&request(), &mut |text| output.push_str(text), &|| {
-                    cancel.load(Ordering::Acquire)
-                });
+            call(definition, model, &|| cancel.load(Ordering::Acquire));
             let elapsed = started.elapsed();
             let closed = server.join().unwrap();
-            assert!(result.is_err());
-            assert!(output.is_empty());
             assert!(
                 elapsed < Duration::from_secs(1),
                 "{provider} headers={headers}: cancellation took {elapsed:?}"

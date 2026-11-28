@@ -90,30 +90,24 @@ impl Agent for LocalAgent {
         request: &crate::models::SummaryRequest,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Option<crate::models::TokenEstimate>, String> {
-        self.model.estimate_request_with_control(
-            &ModelRequest {
-                memory_blocks: &[],
-                max_output_tokens: Some(request.max_output_tokens),
-                system_prompt: request.system_prompt,
-                user_prompt: request.content,
-                history: &[],
-                activity_context: None,
-                tools: &[],
-                images: &[],
-                temperature: None,
-                top_p: None,
-            },
-            interrupted,
-        )
+        self.model
+            .estimate_request_with_control(&request.as_model_request(), interrupted)
     }
     fn summarize(
         &self,
         request: &crate::models::SummaryRequest,
     ) -> Result<crate::models::SummaryResponse, String> {
+        self.summarize_with_control(request, &|| false)
+    }
+    fn summarize_with_control(
+        &self,
+        request: &crate::models::SummaryRequest,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<crate::models::SummaryResponse, String> {
         crate::diagnostics::run(
             "model.summary",
             serde_json::json!({"model": self.model_name()}),
-            || self.model.summarize(request),
+            || self.model.summarize_with_control(request, interrupted),
         )
     }
     fn process_request_with_usage(

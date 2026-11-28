@@ -86,6 +86,21 @@ Official API references: [OpenAI](https://developers.openai.com/api/docs/guides/
 [Gemini](https://aistudio.google.com/api-reference/tokens/count-tokens),
 [DeepSeek offline counting](https://api-docs.deepseek.com/quick_start/token_usage/).
 
+## Summary generation
+
+The agent and provider expose `summarize_with_control` for compaction. All five
+production adapters poll the caller's interruption predicate while awaiting
+response headers and each body chunk. An interruption drops the pending HTTP
+request and returns a non-retryable error. The same transport classifies temporary
+HTTP and network failures for the caller and never retries a request itself.
+Implementations that supply only the synchronous `summarize` method inherit
+interruption checks before and after that call.
+
+Each summary sends the configured instructions and one historical input with an
+explicit output limit. The request contains no tools or images. The adapter
+returns visible text, finish reason and optional provider usage, excluding
+private reasoning. DeepSeek disables thinking for this request.
+
 ## Usage display
 
 Model discovery preserves optional provider-reported `contextWindow` and

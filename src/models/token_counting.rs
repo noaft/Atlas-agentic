@@ -62,25 +62,10 @@ impl CountCache {
             return Ok(*count);
         }
         let url = format!("{}/{path}", config.base_url.trim_end_matches('/'));
-        let raw = super::streaming::read_json_response(
-            |client| {
-                let builder = client.post(url);
-                let builder = match config.provider {
-                    ProviderId::Anthropic => builder
-                        .header("x-api-key", config.api_key.as_deref().unwrap_or_default())
-                        .header(
-                            "anthropic-version",
-                            config.provider.descriptor().api_version.unwrap_or_default(),
-                        ),
-                    ProviderId::Gemini => builder.header(
-                        "x-goog-api-key",
-                        config.api_key.as_deref().unwrap_or_default(),
-                    ),
-                    _ => builder.bearer_auth(config.api_key.as_deref().unwrap_or_default()),
-                };
-                builder.json(&body)
-            },
+        let raw: Value = super::streaming::read_json_response(
+            |client| super::native::async_auth(client.post(url), config).json(&body),
             config.provider.as_str(),
+            super::streaming::JsonOperation::TokenCount,
             interrupted,
         )?;
         let tokens = raw

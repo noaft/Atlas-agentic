@@ -48,48 +48,61 @@ pub(super) fn read_response(
         }
     })
 }
-/// Small JSON control requests share the inference cancellation contract.
-pub(super) fn read_json_response(
+pub(super) enum JsonOperation {
+    TokenCount,
+    Summary,
+}
+
+/// Poll cancellation while awaiting both response headers and each JSON body chunk.
+pub(super) fn read_json_response<T: serde::de::DeserializeOwned>(
     build: impl FnOnce(reqwest::Client) -> reqwest::RequestBuilder,
     provider: &str,
+    operation: JsonOperation,
     interrupted: &dyn Fn() -> bool,
-) -> Result<serde_json::Value, String> {
+) -> Result<T, String> {
+    let (operation, interruption, byte_limit) = match operation {
+        JsonOperation::TokenCount => ("token count", "Token counting interrupted", 64 * 1024),
+        JsonOperation::Summary => ("summary", "Summarization interrupted", MAX_FRAME),
+    };
     if interrupted() {
-        return Err("Token counting interrupted".into());
+        return Err(interruption.into());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|_| "Could not initialize token counting transport")?;
+        .map_err(|_| format!("Could not initialize {operation} transport"))?;
     runtime.block_on(async {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(120))
-            .build().map_err(|_| "Could not initialize token counting client")?;
-        let response = tokio::select! {
+            .build().map_err(|_| format!("Could not initialize {operation} client"))?;
+        let mut response = tokio::select! {
             biased;
-            _ = cancelled(interrupted) => return Err("Token counting interrupted".into()),
-            result = build(client).send() => result.map_err(|e| super::retry::transport_error(provider, "token count", &e))?,
+            _ = cancelled(interrupted) => return Err(interruption.into()),
+            result = build(client).send() => result.map_err(|e| super::retry::transport_error(provider, operation, &e))?,
         };
         if !response.status().is_success() {
-            return Err(super::retry::http_error(provider, "token count", response.status()));
+            return Err(super::retry::http_error(provider, operation, response.status()));
         }
-        let mut response = response;
         let mut bytes = Vec::new();
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = cancelled(interrupted) => return Err("Token counting interrupted".into()),
-                result = response.chunk() => result.map_err(|e| super::retry::transport_error(provider, "token count read", &e))?,
+                _ = cancelled(interrupted) => return Err(interruption.into()),
+                result = response.chunk() => result.map_err(|e| super::retry::transport_error(provider, &format!("{operation} read"), &e))?,
             };
             let Some(chunk) = chunk else { break };
-            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
-                return Err(format!("{provider} token count response exceeds the size limit"));
+            if bytes.len().saturating_add(chunk.len()) > byte_limit {
+                return Err(format!("{provider} {operation} response exceeds the size limit"));
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| format!("{provider} token count response was invalid"))
+        let response = serde_json::from_slice(&bytes).map_err(|_| format!("{provider} {operation} response was invalid"))?;
+        if interrupted() {
+            return Err(interruption.into());
+        }
+        Ok(response)
     })
 }
 

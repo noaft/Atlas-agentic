@@ -73,6 +73,21 @@ pub trait Agent {
     ) -> Result<crate::models::SummaryResponse, String> {
         Err("Agent does not support compaction".into())
     }
+    fn summarize_with_control(
+        &self,
+        request: &crate::models::SummaryRequest,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<crate::models::SummaryResponse, String> {
+        if interrupted() {
+            return Err("Summarization interrupted".into());
+        }
+        let response = self.summarize(request);
+        if interrupted() {
+            return Err("Summarization interrupted".into());
+        }
+        response
+    }
+
     fn process_request_with_usage(
         &self,
         request: &AgentRequest,

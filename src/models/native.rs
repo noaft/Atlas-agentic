@@ -292,35 +292,7 @@ impl ModelProvider for NativeProvider {
         let body = self.payload(request, true)?;
         let mut state = StreamState::default();
         super::streaming::read_response(
-            |client| {
-                let request = client.post(self.endpoint(true));
-                let request = match self.config.provider {
-                    ProviderId::Anthropic => request
-                        .header("x-api-key", self.config.api_key.as_deref().unwrap_or(""))
-                        .header(
-                            "anthropic-version",
-                            self.config
-                                .provider
-                                .descriptor()
-                                .api_version
-                                .unwrap_or_default(),
-                        ),
-                    ProviderId::Gemini => request.header(
-                        "x-goog-api-key",
-                        self.config.api_key.as_deref().unwrap_or(""),
-                    ),
-                    _ => {
-                        if let Some(key) =
-                            self.config.api_key.as_ref().filter(|key| !key.is_empty())
-                        {
-                            request.bearer_auth(key)
-                        } else {
-                            request
-                        }
-                    }
-                };
-                request.json(&body)
-            },
+            |client| async_auth(client.post(self.endpoint(true)), &self.config).json(&body),
             self.config.provider.as_str(),
             Some(std::time::Duration::from_secs(120)),
             interrupted,
@@ -379,18 +351,21 @@ impl ModelProvider for NativeProvider {
         self.stream_with_usage(request, delta).map(|r| r.content)
     }
     fn summarize(&self, request: &SummaryRequest) -> Result<SummaryResponse, String> {
-        let result = self.wire(&ModelRequest {
-            memory_blocks: &[],
-            max_output_tokens: Some(request.max_output_tokens),
-            system_prompt: request.system_prompt,
-            user_prompt: request.content,
-            history: &[],
-            activity_context: None,
-            tools: &[],
-            images: &[],
-            temperature: None,
-            top_p: None,
-        })?;
+        self.summarize_with_control(request, &|| false)
+    }
+    fn summarize_with_control(
+        &self,
+        request: &SummaryRequest,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<SummaryResponse, String> {
+        let body = self.payload(&request.as_model_request(), false)?;
+        let raw = super::streaming::read_json_response(
+            |client| async_auth(client.post(self.endpoint(false)), &self.config).json(&body),
+            self.config.provider.as_str(),
+            super::streaming::JsonOperation::Summary,
+            interrupted,
+        )?;
+        let result = self.parse(&raw)?;
         Ok(SummaryResponse {
             content: result.text,
             usage: result.usage,
@@ -421,6 +396,29 @@ pub(crate) fn validate_profile(config: &EffectiveSettings) -> Result<(), String>
     Ok(())
 }
 pub(crate) fn auth(builder: RequestBuilder, config: &EffectiveSettings) -> RequestBuilder {
+    match config.provider {
+        ProviderId::Anthropic => builder
+            .header("x-api-key", config.api_key.as_deref().unwrap_or(""))
+            .header(
+                "anthropic-version",
+                config.provider.descriptor().api_version.unwrap_or_default(),
+            ),
+        ProviderId::Gemini => {
+            builder.header("x-goog-api-key", config.api_key.as_deref().unwrap_or(""))
+        }
+        _ => {
+            if let Some(key) = config.api_key.as_ref().filter(|k| !k.is_empty()) {
+                builder.bearer_auth(key)
+            } else {
+                builder
+            }
+        }
+    }
+}
+pub(super) fn async_auth(
+    builder: reqwest::RequestBuilder,
+    config: &EffectiveSettings,
+) -> reqwest::RequestBuilder {
     match config.provider {
         ProviderId::Anthropic => builder
             .header("x-api-key", config.api_key.as_deref().unwrap_or(""))

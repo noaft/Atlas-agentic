@@ -56,6 +56,23 @@ pub struct SummaryRequest<'a> {
     pub content: &'a str,
     pub max_output_tokens: u64,
 }
+impl SummaryRequest<'_> {
+    pub(crate) fn as_model_request(&self) -> ModelRequest<'_> {
+        ModelRequest {
+            memory_blocks: &[],
+            max_output_tokens: Some(self.max_output_tokens),
+            system_prompt: self.system_prompt,
+            user_prompt: self.content,
+            history: &[],
+            activity_context: None,
+            tools: &[],
+            images: &[],
+            temperature: None,
+            top_p: None,
+        }
+    }
+}
+
 pub struct SummaryResponse {
     pub content: String,
     pub usage: Option<ModelUsage>,
@@ -94,6 +111,21 @@ pub trait ModelProvider {
     }
     fn summarize(&self, _request: &SummaryRequest) -> Result<SummaryResponse, String> {
         Err("Model provider does not support compaction".into())
+    }
+
+    fn summarize_with_control(
+        &self,
+        request: &SummaryRequest,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<SummaryResponse, String> {
+        if interrupted() {
+            return Err("Summarization interrupted".into());
+        }
+        let response = self.summarize(request);
+        if interrupted() {
+            return Err("Summarization interrupted".into());
+        }
+        response
     }
 
     fn complete(&self, request: &ModelRequest) -> Result<String, String>;

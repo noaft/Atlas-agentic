@@ -121,39 +121,27 @@ impl ModelProvider for DeepSeekProvider {
         }))
     }
     fn summarize(&self, request: &super::SummaryRequest) -> Result<super::SummaryResponse, String> {
-        let mut payload = self.chat_request(
-            &ModelRequest {
-                memory_blocks: &[],
-                max_output_tokens: Some(request.max_output_tokens),
-                system_prompt: request.system_prompt,
-                user_prompt: request.content,
-                history: &[],
-                activity_context: None,
-                tools: &[],
-                images: &[],
-                temperature: None,
-                top_p: None,
-            },
-            false,
-        )?;
+        self.summarize_with_control(request, &|| false)
+    }
+    fn summarize_with_control(
+        &self,
+        request: &super::SummaryRequest,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<super::SummaryResponse, String> {
+        let mut payload = self.chat_request(&request.as_model_request(), false)?;
         // A bounded memory job needs its budget for the final summary, not reasoning.
         payload.thinking = Some(ThinkingMode { mode: "disabled" });
-        let response = self
-            .client
-            .post(self.chat_url())
-            .bearer_auth(&self.config.api_key)
-            .json(&payload)
-            .send()
-            .map_err(|e| format!("Summary request failed: {e}"))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "Summary request returned HTTP {}",
-                response.status()
-            ));
-        }
-        let response: ChatResponse = response
-            .json()
-            .map_err(|e| format!("Invalid summary response: {e}"))?;
+        let response: ChatResponse = super::streaming::read_json_response(
+            |client| {
+                client
+                    .post(self.chat_url())
+                    .bearer_auth(&self.config.api_key)
+                    .json(&payload)
+            },
+            "DeepSeek",
+            super::streaming::JsonOperation::Summary,
+            interrupted,
+        )?;
         let usage = response
             .usage
             .as_ref()

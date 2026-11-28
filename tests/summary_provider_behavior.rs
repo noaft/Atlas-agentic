@@ -52,7 +52,7 @@ fn server(
 #[test]
 fn summary_uses_only_system_and_one_input_with_explicit_output_limit() {
     let (provider, rx, thread) = server(
-        serde_json::json!({"choices":[{"message":{"content":"summary"},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}}),
+        serde_json::json!({"choices":[{"message":{"content":"summary","reasoning_content":"private reasoning"},"finish_reason":"length"}],"usage":{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112}}),
     );
     let response = provider
         .summarize(&SummaryRequest {
@@ -61,6 +61,7 @@ fn summary_uses_only_system_and_one_input_with_explicit_output_limit() {
             max_output_tokens: 12,
         })
         .unwrap();
+    assert_eq!(response.content, "summary");
     assert_eq!(response.finish_reason, "length");
     assert_eq!(response.usage.unwrap().total_tokens, 112);
     let request = rx.recv().unwrap();
