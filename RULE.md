@@ -78,3 +78,20 @@ Update the relevant reference when behavior, configuration, or structure changes
 Keep `README.md` for quick start, `AGENTS.md` for contributor instructions and links,
 `VISION.md` for product direction, and this file for coding rules. Avoid repeating
 a detailed contract across these documents.
+
+## 12. Use the repository Git identity
+
+Commits in this repository use `noaft <nvantoan1203@gmail.com>` for both author
+and committer. Set repository-local `user.name` and `user.email`; do not inherit
+the machine's global work/GitLab identity.
+
+Keep `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, and
+`GIT_COMMITTER_EMAIL` aligned in the ignored `.env.local`. Git does not load this
+file automatically: apply only these identity values when needed, rather than
+sourcing the entire file. Never print credentials or commit `.env.local`.
+
+Before creating a commit, check the effective author and committer with
+`git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT`, including any
+environment overrides. Before pushing, inspect author and committer metadata
+for every outgoing commit; both must match the repository identity. A GitHub
+remote or authentication token does not determine commit authorship.
