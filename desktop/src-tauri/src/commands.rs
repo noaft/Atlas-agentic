@@ -807,6 +807,8 @@ impl ToolAuthorizer for DesktopAuthorizer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsViewDto {
+    pub compaction: atlas_agentic::settings::CompactionSettings,
+    pub compaction_defaults: atlas_agentic::sessions::compaction::EventCompactionPolicy,
     pub provider: ProviderId,
     pub source: Option<ModelSource>,
     pub providers: Vec<ProviderSettingsView>,
@@ -827,6 +829,8 @@ pub struct SettingsViewDto {
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveSettingsInput {
+    #[serde(default)]
+    pub compaction: Option<atlas_agentic::settings::CompactionSettingsPatch>,
     #[serde(default)]
     pub selected_provider: Option<ProviderId>,
     #[serde(default)]
@@ -862,13 +866,19 @@ fn load_settings_impl(state: &DesktopState) -> Result<SettingsViewDto, String> {
                 Err(error) => (None, true, Some(error)),
             },
         };
-    Ok(settings_view(
+    let mut view = settings_view(
         &saved,
         effective,
         default_workspace,
         default_workspace_automatic,
         default_workspace_error,
-    ))
+    );
+    if let Ok(definition) =
+        atlas_agentic::agents::LocalAgentDefinition::from_file(&state.agent_file)
+    {
+        view.compaction_defaults = definition.event_compaction;
+    }
+    Ok(view)
 }
 
 fn settings_view(
@@ -901,6 +911,8 @@ fn settings_view(
         .collect();
     let profile = saved.provider_profile(effective.provider);
     SettingsViewDto {
+        compaction: saved.compaction.clone(),
+        compaction_defaults: Default::default(),
         provider: effective.provider,
         source: effective.source.clone(),
         providers: provider_settings::views(saved),
@@ -967,6 +979,9 @@ fn save_settings_impl(
                 if let Some(limits) = &input.model_limits {
                     saved.conversation.model_limits = limits.clone();
                 }
+            }
+            if let Some(patch) = input.compaction {
+                saved.compaction.apply(patch)?;
             }
             saved.workspace.default_path = input
                 .default_workspace_path
@@ -3359,6 +3374,7 @@ conversation_title_prompt = "Return a short title."
             history_limit: saved.conversation.history_limit,
             default_workspace_path: None,
             default_permission_mode: PermissionMode::Ask,
+            compaction: None,
             process_limits: None,
         };
 
@@ -3407,6 +3423,7 @@ conversation_title_prompt = "Return a short title."
                 history_limit: defaults.conversation.history_limit,
                 default_workspace_path: None,
                 default_permission_mode: PermissionMode::Ask,
+                compaction: None,
                 process_limits: None,
             },
             &state,
@@ -3442,6 +3459,43 @@ conversation_title_prompt = "Return a short title."
     }
 
     #[test]
+    fn compaction_settings_round_trip_through_native_save_and_load() {
+        let data = TempDir::new().unwrap();
+        let settings_store = SettingsStore::at(data.path().join("settings.json"));
+        let state = DesktopState::new_with_settings(
+            ConversationStore::at(data.path().join("history")),
+            settings_store,
+        );
+        let before = load_settings_impl(&state).unwrap();
+        let initial = serde_json::json!({
+            "apiKey": null, "clearApiKey": false, "baseUrl": before.base_url,
+            "model": before.active_model, "historyLimit": 40, "defaultWorkspacePath": null,
+            "defaultPermissionMode": "ask",
+        });
+        let mut edited = initial.clone();
+        let mut policy = before.compaction_defaults.clone();
+        policy.auto_enabled = true;
+        edited["compaction"] = serde_json::json!({"global": {"policy": &policy}});
+        let after = save_settings_impl(serde_json::from_value(edited).unwrap(), &state).unwrap();
+        assert_eq!(after.compaction.global.as_ref(), Some(&policy));
+
+        save_settings_impl(serde_json::from_value(initial.clone()).unwrap(), &state).unwrap();
+        assert_eq!(
+            load_settings_impl(&state)
+                .unwrap()
+                .compaction
+                .global
+                .as_ref(),
+            Some(&policy)
+        );
+
+        let mut cleared = initial;
+        cleared["compaction"] = serde_json::json!({"global": {"policy": null}});
+        let after = save_settings_impl(serde_json::from_value(cleared).unwrap(), &state).unwrap();
+        assert!(after.compaction.global.is_none());
+    }
+
+    #[test]
     fn invalid_settings_save_preserves_the_previous_file() {
         let data = TempDir::new().unwrap();
         let config = TempDir::new().unwrap();
@@ -3463,6 +3517,7 @@ conversation_title_prompt = "Return a short title."
                 history_limit: 0,
                 default_workspace_path: None,
                 default_permission_mode: PermissionMode::Ask,
+                compaction: None,
                 process_limits: None,
             },
             &state,
@@ -3634,6 +3689,7 @@ conversation_title_prompt = "Return a short title."
                 history_limit: 40,
                 default_workspace_path: None,
                 default_permission_mode: PermissionMode::Ask,
+                compaction: None,
                 process_limits: None,
             },
             &state,

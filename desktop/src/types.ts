@@ -202,7 +202,7 @@ export interface CompactionFailure {
   task: {id: string; arguments: Record<string, unknown>} | null;
 }
 
-export type SettingsSection = "models" | "connections" | "skills" | "workspace" | "permissions";
+export type SettingsSection = "compaction" | "models" | "connections" | "skills" | "workspace" | "permissions";
 
 export interface ChatState {
   queuedInputs?: QueuedInput[];
@@ -243,6 +243,7 @@ export interface ChatState {
   toolActivity: ToolActivity[];
   screen: "chat" | "settings";
   settingsSection: SettingsSection;
+  compactionScope: "global" | "model";
   settings: SettingsView | null;
   settingsDraft: SettingsDraft | null;
   settingsModels?: ModelInfo[];
@@ -266,7 +267,40 @@ export interface ConversationGroup {
 
 export type ApiKeySource = "missing" | "settings" | "environment";
 
+export interface CompactionPolicy {
+  auto_enabled: boolean;
+  trigger_percent: number;
+  target_percent: number;
+  compact_budget_percent: number;
+  chunk_budget_percent: number;
+  packing_factor: number;
+  headroom_percent: number;
+  selection_rounds: number;
+  max_continuations: number;
+  recent_exchanges: number;
+  recent_work_units: number;
+  leaf_output_tokens: number;
+  merge_output_tokens: number;
+  max_summary_jobs: number;
+  max_retries_per_job: number;
+  operation_deadline_seconds: number;
+  next_input_reserve_tokens: number;
+  safety_margin_tokens: number;
+}
+
+export interface CompactionSettings {
+  global: CompactionPolicy | null;
+  models: Record<string, Record<string, CompactionPolicy>>;
+}
+
+export interface CompactionSettingsPatch {
+  global?: { policy: CompactionPolicy | null };
+  models: Array<{ sourceId: string; model: string; policy: CompactionPolicy | null }>;
+}
+
 export interface SettingsView {
+  compaction?: CompactionSettings;
+  compactionDefaults?: CompactionPolicy;
   provider?: ProviderId;
   source?: ModelSource | null;
   providers?: ProviderSettingsView[];
@@ -285,6 +319,7 @@ export interface SettingsView {
 }
 
 export interface SettingsDraft extends ProviderDraft {
+  compaction?: CompactionSettingsPatch;
   selectedProvider?: ProviderId;
   profileDrafts?: Partial<Record<ProviderId, ProviderDraft>>;
   editedProviders?: ProviderId[];
@@ -300,6 +335,7 @@ export interface SettingsDraft extends ProviderDraft {
 }
 
 export interface SaveSettingsInput {
+  compaction?: CompactionSettingsPatch;
   selectedProvider?: ProviderId;
   profilePatches?: ProviderSettingsPatch[];
   modelLimits?: Record<string, ModelLimits>;
@@ -341,10 +377,11 @@ export interface McpConnectionStatus {
 export interface EventSummaryClaim {text: string; evidence: string; sources: string[]}
 export interface EventSummaryNode {
   id: string; level: number; sourceRanges: Array<{start: number; endExclusive: number}>;
-  summary: {intent: EventSummaryClaim[]; constraints: EventSummaryClaim[]; decisions: EventSummaryClaim[]; actions: EventSummaryClaim[]; verification: EventSummaryClaim[]; unresolved: EventSummaryClaim[]; remaining: EventSummaryClaim[]; references: string[]};
+  summary: {recordContext?: {target: string; records: Array<{id: string; action: string; change: string}>}; intent: EventSummaryClaim[]; constraints: EventSummaryClaim[]; decisions: EventSummaryClaim[]; actions: EventSummaryClaim[]; verification: EventSummaryClaim[]; unresolved: EventSummaryClaim[]; remaining: EventSummaryClaim[]; references: string[]};
 }
 export interface EventCompactionView {
   checkpointId: string | null; roots: EventSummaryNode[]; warnings: string[];
+  compactBudgetReached?: boolean | null;
   lastOperationStatus?: string | null; lastOperationUsage?: Array<ModelUsage | null>;
   inputBefore: number | null; inputAfter: number | null; targetReached: boolean | null;
 }

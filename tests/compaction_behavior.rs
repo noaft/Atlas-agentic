@@ -60,30 +60,12 @@ impl ModelProvider for Budgeted {
     }
     fn summarize(&self, request: &SummaryRequest) -> Result<SummaryResponse, String> {
         let payload: serde_json::Value = serde_json::from_str(request.content).unwrap();
-        let id = payload["sources"][0]["itemId"]
+        let last = payload["sources"].as_array().unwrap().last().unwrap();
+        let id = last["itemId"]
             .as_str()
-            .or_else(|| payload["sources"][0]["sourceItemIds"][0].as_str())
+            .or_else(|| last["childId"].as_str())
             .unwrap();
-        let mut references: Vec<_> = payload["sources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|s| {
-                s["summary"]["references"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-            })
-            .collect();
-        if references.is_empty() {
-            references.push(serde_json::json!(id));
-        }
-        let content=serde_json::json!({
-            "intent":[{"text":"old goal","evidence":"reported","sources":[id]}],
-            "constraints":[],"decisions":[],"actions":[],"verification":[],"unresolved":[],"remaining":[],
-            "references":references,"requiredFactIds":payload["requiredFactIds"]
-        }).to_string();
+        let content=serde_json::json!({"target":"old goal","records":[{"action":"Preserve old work","change":"old goal"}],"processedThrough":id,"done":true}).to_string();
         Ok(SummaryResponse {
             content,
             usage: None,
@@ -92,7 +74,7 @@ impl ModelProvider for Budgeted {
     }
 }
 fn fixture(calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>) -> Runtime {
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100").unwrap();
     Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(Budgeted(calls)),
@@ -179,7 +161,8 @@ fn corrupt_checkpoint_keeps_transcript_and_falls_back_to_verified_raw_context() 
         .iter_mut()
         .find(|e| e["kind"] == "compaction_checkpoint")
         .unwrap();
-    e["data"]["newNodes"][0]["summary"]["intent"][0]["text"] = serde_json::json!("forged summary");
+    e["data"]["newNodes"][0]["summary"]["recordContext"]["records"][0]["change"] =
+        serde_json::json!("forged summary");
     std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
     let view = store.compaction_view(&saved.id).unwrap();
     assert!(view.roots.is_empty());
@@ -264,7 +247,7 @@ impl ModelProvider for LongTurn {
 fn active_turn_compacts_old_observed_selected_output_inside_the_actual_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nauto_enabled=true\ntrigger_percent=52\ntarget_percent=35\nrecent_work_units=2").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100\nauto_enabled=true\ntrigger_percent=52\ntarget_percent=35\nrecent_work_units=2").unwrap();
     let chats = std::rc::Rc::default();
     let summaries = std::rc::Rc::default();
     let rt = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
@@ -316,7 +299,7 @@ impl ModelProvider for InputOnly {
 fn independent_input_limit_alone_rejects_oversized_chat_before_inference() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100").unwrap();
     let rt = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(InputOnly),
@@ -328,7 +311,7 @@ fn independent_input_limit_alone_rejects_oversized_chat_before_inference() {
     assert!(store.list().unwrap().is_empty());
 }
 #[test]
-fn deep_merges_three_adjacent_equal_level_nodes_and_reopens_only_the_parent() {
+fn deep_keeps_record_blocks_separate_while_compact_budget_has_room() {
     use atlas_agentic::sessions::compaction::CompactionDepth;
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
@@ -343,10 +326,18 @@ fn deep_merges_three_adjacent_equal_level_nodes_and_reopens_only_the_parent() {
         .compact_depth_cancellable(&saved.id, CompactionDepth::Deep, &mut |_| {}, None)
         .unwrap();
     let view = store.compaction_view(&saved.id).unwrap();
-    assert_eq!(view.roots.len(), 1);
-    assert_eq!(view.roots[0].level, 1);
-    assert_eq!(view.roots[0].children.len(), 3);
-    assert_eq!(view.roots[0].source_item_ids.len(), 6);
+    assert_eq!(view.roots.len(), 3);
+    assert!(view
+        .roots
+        .iter()
+        .all(|n| n.level == 0 && n.children.is_empty()));
+    assert_eq!(
+        view.roots
+            .iter()
+            .map(|n| n.source_item_ids.len())
+            .sum::<usize>(),
+        6
+    );
     assert!(view.warnings.is_empty());
 }
 
@@ -498,7 +489,7 @@ fn corrupt_derived_body_cannot_hide_raw_transcript_or_bypass_unknown_budget() {
     let path = sessions.find(&saved.id).unwrap().unwrap();
     let original: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100").unwrap();
     let unknown = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(NoInference),

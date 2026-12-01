@@ -3,10 +3,13 @@ mod cache;
 mod checkpoint;
 mod engine;
 mod ledger;
+mod record_ops;
+mod records;
 pub(crate) use checkpoint::Frontier;
 pub use checkpoint::{CompactionView, Node, Range, StructuredSummary};
 pub(crate) use engine::{operate, Operation, Selection, TurnCompactionState};
 pub(crate) use ledger::{items, Item};
+pub use records::{Record, RecordContext};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,12 +20,24 @@ pub enum CompactionDepth {
     Deep,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EventCompactionPolicy {
     pub auto_enabled: bool,
     pub trigger_percent: u64,
     pub target_percent: u64,
+    #[serde(default = "default_compact_budget_percent")]
+    pub compact_budget_percent: u64,
+    #[serde(default = "default_chunk_budget_percent")]
+    pub chunk_budget_percent: u64,
+    #[serde(default = "default_selection_rounds")]
+    pub selection_rounds: usize,
+    #[serde(default = "default_packing_factor")]
+    pub packing_factor: u64,
+    #[serde(default = "default_headroom_percent")]
+    pub headroom_percent: u64,
+    #[serde(default = "default_max_continuations")]
+    pub max_continuations: usize,
     pub recent_exchanges: usize,
     pub recent_work_units: usize,
     pub leaf_output_tokens: u64,
@@ -52,13 +67,36 @@ impl EventCompactionPolicy {
             .try_into()
             .map_err(|e| format!("Invalid event compaction policy: {e}"))
     }
-    pub(crate) fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate_historical(&self) -> Result<(), String> {
         if self.target_percent == 0
             || self.target_percent >= self.trigger_percent
             || self.trigger_percent >= 100
             || self.leaf_output_tokens == 0
             || self.merge_output_tokens == 0
             || self.max_summary_jobs == 0
+            || self.operation_deadline_seconds == 0
+            || self.operation_deadline_seconds > 86400
+        {
+            return Err("Invalid historical compaction policy".into());
+        }
+        Ok(())
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=100).contains(&self.compact_budget_percent)
+            || !(1..=100).contains(&self.chunk_budget_percent)
+            || !(1..=2).contains(&self.selection_rounds)
+            || !(1..=100).contains(&self.packing_factor)
+            || !(1..100).contains(&self.headroom_percent)
+            || !(1..=32).contains(&self.max_continuations)
+            || self.target_percent == 0
+            || self.target_percent >= self.trigger_percent
+            || self.trigger_percent >= 100
+            || self.leaf_output_tokens == 0
+            || self.merge_output_tokens == 0
+            || !(1..=128).contains(&self.max_summary_jobs)
+            || self.max_retries_per_job > 10
+            || self.recent_exchanges > 1000
+            || self.recent_work_units > 1000
             || self.operation_deadline_seconds == 0
             || self.operation_deadline_seconds > 86400
         {
@@ -82,3 +120,30 @@ mod live;
 
 #[cfg(test)]
 mod retry_tests;
+
+#[cfg(test)]
+mod records_tests;
+
+fn default_compact_budget_percent() -> u64 {
+    EventCompactionPolicy::default().compact_budget_percent
+}
+
+fn default_chunk_budget_percent() -> u64 {
+    EventCompactionPolicy::default().chunk_budget_percent
+}
+
+fn default_selection_rounds() -> usize {
+    EventCompactionPolicy::default().selection_rounds
+}
+
+fn default_packing_factor() -> u64 {
+    EventCompactionPolicy::default().packing_factor
+}
+
+fn default_headroom_percent() -> u64 {
+    EventCompactionPolicy::default().headroom_percent
+}
+
+fn default_max_continuations() -> usize {
+    EventCompactionPolicy::default().max_continuations
+}

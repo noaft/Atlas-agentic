@@ -83,14 +83,12 @@ impl ModelProvider for FlakyCount {
             return Err("summary failed".into());
         }
         let payload: Value = serde_json::from_str(r.content).unwrap();
-        let id = &payload["sources"][0]["itemId"];
-        let content = json!({
-            "intent": [{"text":"verified reduced history","evidence":"reported","sources":[id]}],
-            "constraints": [], "decisions": [], "actions": [], "verification": [],
-            "unresolved": [], "remaining": [], "references": [id],
-            "requiredFactIds": payload["requiredFactIds"],
-        })
-        .to_string();
+        let last = payload["sources"].as_array().unwrap().last().unwrap();
+        let id = last["itemId"]
+            .as_str()
+            .or_else(|| last["childId"].as_str())
+            .unwrap();
+        let content=json!({"target":"verified reduced history","records":[{"action":"Retain context","change":"verified reduced history"}],"processedThrough":id,"done":true}).to_string();
         Ok(SummaryResponse {
             content,
             finish_reason: "stop".into(),
@@ -110,6 +108,7 @@ fn definition() -> LocalAgentDefinition {
         conversation_title_prompt = "title"
         [event_compaction]
         auto_enabled = true
+        trigger_percent = 75
     "#,
     )
     .unwrap()

@@ -23,6 +23,10 @@ pub struct Claim {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StructuredSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_context: Option<super::RecordContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_evidence: Vec<serde_json::Value>,
     pub intent: Vec<Claim>,
     pub constraints: Vec<Claim>,
     pub decisions: Vec<Claim>,
@@ -34,7 +38,55 @@ pub struct StructuredSummary {
     pub required_fact_ids: Vec<String>,
 }
 impl StructuredSummary {
+    pub(super) fn from_records(context: super::RecordContext, items: &[Item]) -> Self {
+        Self {
+            record_context: Some(context),
+            native_evidence: native_evidence(items),
+            intent: vec![],
+            constraints: vec![],
+            decisions: vec![],
+            actions: vec![],
+            verification: vec![],
+            unresolved: vec![],
+            remaining: vec![],
+            references: vec![],
+            required_fact_ids: items.iter().filter_map(|i| i.fact.clone()).collect(),
+        }
+    }
+    pub(super) fn visible(&self) -> serde_json::Value {
+        match &self.record_context {
+            Some(context) => {
+                serde_json::json!({"target": context.target, "records": context.records, "nativeStatus": self.required_fact_ids, "executionStatus": self.native_evidence})
+            }
+            None => serde_json::to_value(self).expect("structured summary"),
+        }
+    }
     fn validate(&self, items: &[Item]) -> Result<(), String> {
+        if let Some(context) = &self.record_context {
+            if context.valid()
+                && self.native_evidence == native_evidence(items)
+                && self.required_fact_ids
+                    == items
+                        .iter()
+                        .filter_map(|i| i.fact.clone())
+                        .collect::<Vec<_>>()
+                && [
+                    &self.intent,
+                    &self.constraints,
+                    &self.decisions,
+                    &self.actions,
+                    &self.verification,
+                    &self.unresolved,
+                    &self.remaining,
+                ]
+                .iter()
+                .all(|v| v.is_empty())
+                && self.references.is_empty()
+            {
+                return Ok(());
+            }
+            return Err("Invalid compact record context or native facts".into());
+        }
         let ids: HashMap<_, _> = items.iter().map(|i| (&i.id, i)).collect();
         let facts: Vec<_> = items.iter().filter_map(|i| i.fact.clone()).collect();
         let refs: HashSet<_> = self.references.iter().collect();
@@ -50,7 +102,8 @@ impl StructuredSummary {
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-        if self.required_fact_ids != facts
+        if !self.native_evidence.is_empty()
+            || self.required_fact_ids != facts
             || claims.is_empty()
             || refs.is_empty()
             || refs.len() != self.references.len()
@@ -99,10 +152,11 @@ impl Node {
         summary: StructuredSummary,
     ) -> Result<Self, String> {
         summary.validate(src)?;
-        if children
-            .iter()
-            .flat_map(|node| node.summary.references.iter())
-            .any(|id| !summary.references.contains(id))
+        if summary.record_context.is_none()
+            && children
+                .iter()
+                .flat_map(|node| node.summary.references.iter())
+                .any(|id| !summary.references.contains(id))
         {
             return Err("Merged summary omitted a child reference".into());
         }
@@ -123,7 +177,11 @@ impl Node {
         }
         Ok(Self {
             id: uuid::Uuid::new_v4().to_string(),
-            level: children.first().map_or(0, |n| n.level + 1),
+            level: children
+                .iter()
+                .map(|n| n.level)
+                .max()
+                .map_or(0, |level| level + 1),
             children: children.iter().map(|n| n.id.clone()).collect(),
             child_digests: children.iter().map(digest).collect(),
             source_ranges,
@@ -140,11 +198,15 @@ impl Node {
             content: format!(
                 "[Historical Atlas summary, level {}]\n{}",
                 self.level,
-                serde_json::to_string(&self.summary).expect("structured summary")
+                self.summary.visible()
             ),
         }
     }
 }
+fn native_evidence(items: &[Item]) -> Vec<serde_json::Value> {
+    items.iter().filter_map(|i|i.selection.as_ref().map(|selection|serde_json::json!({"executionId":selection["executionId"],"revision":selection["revision"],"executionStatus":selection["executionStatus"],"owner":i.owner}))).collect()
+}
+
 fn source_digest(src: &[Item]) -> String {
     digest(&src.iter().map(Item::fingerprint).collect::<Vec<_>>())
 }
@@ -167,6 +229,8 @@ pub(super) struct Checkpoint {
     pub target_reached: bool,
     pub input_before: u64,
     pub input_after: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_budget_reached: Option<bool>,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,6 +241,7 @@ pub struct CompactionView {
     pub input_before: Option<u64>,
     pub input_after: Option<u64>,
     pub target_reached: Option<bool>,
+    pub compact_budget_reached: Option<bool>,
     pub last_operation_status: Option<String>,
     pub last_operation_usage: Vec<Option<crate::models::ModelUsage>>,
 }
@@ -215,7 +280,11 @@ impl Frontier {
                     }
                     // Reconstruct exactly the projection seen at N. In particular a
                     // later terminal result can remove an earlier "outcome unknown" item.
-                    cp.policy.validate()?;
+                    if cp.schema_version == 1 {
+                        cp.policy.validate_historical()?;
+                    } else {
+                        cp.policy.validate()?;
+                    }
                     let active = (cp.trigger == "automatic").then_some(event.turn_id.as_str());
                     let prefix = super::items(
                         &events[..cp.source_high_watermark as usize],
@@ -262,7 +331,7 @@ impl Frontier {
         src: &[Item],
         check_pins: bool,
     ) -> Result<(), String> {
-        if cp.schema_version != 1
+        if !matches!(cp.schema_version, 1 | 2)
             || cp.policy_version != 1
             || cp.owner_agent_run_id.is_some()
             || cp.previous_checkpoint_id != self.view.checkpoint_id
@@ -296,6 +365,7 @@ impl Frontier {
                 .ok_or("Invalid checkpoint range")?;
             if !span.iter().map(|i| &i.id).eq(&n.source_item_ids)
                 || (check_pins && span.iter().any(|i| i.pinned))
+                || (cp.schema_version == 2 && span.iter().any(|i| i.owner != span[0].owner))
                 || n.id.is_empty()
                 || next.nodes.contains_key(&n.id)
             {
@@ -313,7 +383,8 @@ impl Frontier {
                 if !replaced.is_empty() || !n.children.is_empty() {
                     return Err("Overlapping leaf coverage".into());
                 }
-            } else if replaced.len() != 3
+            } else if (cp.schema_version == 1 && replaced.len() != 3)
+                || (cp.schema_version == 2 && replaced.is_empty())
                 || !replaced.iter().map(|r| &r.id).eq(&n.children)
                 || !replaced
                     .iter()
@@ -321,7 +392,7 @@ impl Frontier {
                     .eq(&n.source_item_ids)
                 || replaced
                     .iter()
-                    .any(|r| r.level.checked_add(1) != Some(n.level))
+                    .any(|r| cp.schema_version == 1 && r.level.checked_add(1) != Some(n.level))
             {
                 return Err("Invalid parent adjacency or child level".into());
             }
@@ -346,6 +417,7 @@ impl Frontier {
         next.view.input_before = Some(cp.input_before);
         next.view.input_after = Some(cp.input_after);
         next.view.target_reached = Some(cp.target_reached);
+        next.view.compact_budget_reached = cp.compact_budget_reached;
         *self = next;
         Ok(())
     }
@@ -420,6 +492,7 @@ impl Frontier {
             target_reached: false,
             input_before: before,
             input_after: 0,
+            compact_budget_reached: None,
         }
     }
 }
@@ -478,5 +551,36 @@ mod tests {
         let mut empty = report(&item.id);
         empty.intent.clear();
         assert!(Node::new(&[item], &[], empty).is_err());
+    }
+    #[test]
+    fn records_preserve_execution_failure_separately_from_successful_read() {
+        let mut item = source(1);
+        item.selection = Some(
+            serde_json::json!({"executionId":"execution-42","revision":7,"executionStatus":"failed"}),
+        );
+        item.fact = Some("read_execution:succeeded".into());
+        let context = super::super::RecordContext {
+            target: "Inspect failure".into(),
+            records: vec![],
+        };
+        let summary = StructuredSummary::from_records(context, std::slice::from_ref(&item));
+        let visible = summary.visible();
+        assert_eq!(visible["executionStatus"][0]["executionId"], "execution-42");
+        assert_eq!(visible["executionStatus"][0]["executionStatus"], "failed");
+        assert!(summary.validate(std::slice::from_ref(&item)).is_ok());
+        let mut forged = summary;
+        forged.native_evidence.clear();
+        assert!(forged.validate(&[item]).is_err());
+    }
+    #[test]
+    fn historical_policy_limits_remain_readable_after_new_settings_bounds() {
+        let policy = super::super::EventCompactionPolicy {
+            max_summary_jobs: 200,
+            max_retries_per_job: 15,
+            recent_exchanges: 2000,
+            ..Default::default()
+        };
+        assert!(policy.validate().is_err());
+        assert!(policy.validate_historical().is_ok());
     }
 }

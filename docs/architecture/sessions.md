@@ -104,12 +104,20 @@ when a later writer is activated. Automatic work belongs to its current turn.
 Before first chat acceptance, derived state stays staged in memory. Successful
 summaries and failed attempts have separate maintenance usage records.
 
-Checkpoints store versioned source digests, bounded source ranges, full item
-coverage, structured claims, native facts, child digests and the resulting
-ordered roots. Each publication uses one atomic session replacement. On
-reopen the derived chain is validated independently of the raw transcript.
-A bad node, derived operation field or predecessor produces an inspection warning. The outer native lifecycle independently establishes ownership. The last verified frontier supplies context only after a positive capacity and token check. Loading a session performs no repair writes or
-model requests. See the [event compaction design](event-compaction.md).
+Checkpoints store versioned source digests, source event ranges, item coverage,
+native facts, child digests, and ordered roots. Atlas reads schema 1 checkpoints
+with their original structured claims. New record checkpoints use schema 2 and
+store the Target, records with runtime IDs, and the native coverage that the
+derived nodes replace. When selection drops a record from model context, the
+checkpoint continues to cover the underlying source items. The raw transcript
+remains available for inspection. Loading a checkpoint never regenerates it.
+
+Each publication uses an atomic session replacement. On reopen, Atlas checks the
+derived chain independently of the raw transcript. An invalid node, operation
+field or predecessor produces an inspection warning. The outer native lifecycle
+establishes ownership. The last verified frontier supplies context only after
+a positive capacity and token check. See the [current compaction
+contract](conversations.md#building-model-input).
 
 ## Existing data
 
@@ -152,3 +160,7 @@ file sizes, backup count, field bounds and bounded lock waits. Session and turn
 IDs correlate with request IDs. Diagnostic fields include sequence, kind,
 call/model/tool identifiers and usage. Prompts, raw provider responses, tool
 arguments/output, screenshots and credentials stay out of diagnostics.
+
+Record checkpoints retain native execution identity, revision and status independently
+of the read tool outcome. Historical schema-1 policies replay using their original
+validation bounds; stricter current Settings bounds do not invalidate saved history.

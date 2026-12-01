@@ -53,21 +53,43 @@ explicitly bounded evidence is labelled when truncated. User/assistant transcrip
 text must fit configured event/session limits rather than be silently truncated.
 
 A saved chat supports normal and deep event compaction. Normal counts the full
-idle request with its effective model and tool catalog and reserves space for a
-new input. A request below target finishes before any summary, lifecycle event
-or schema upgrade. Deep can form leaves and merge three adjacent same-level
-nodes under the same job, capacity and cancellation limits. Summarization uses
-the frozen model profile with an isolated structured prompt and no tools.
+idle request with its effective model and tool catalog and reserves space for
+a new input. When the request and compact context fit their targets, normal
+compaction returns without generation or a checkpoint write. Deep can attempt
+more compaction within the same limits and under the same pin rules.
+Compaction uses the effective model with an isolated prompt and no tools.
 
-Automatic compaction is opt-in via `[event_compaction]` in the agent definition.
-The defaults in `config/event-compaction.toml` trigger at 75% of the effective
-input budget and aim for 50%. Combined and independent input constraints are
-applied separately. Keep the last two sealed exchanges and the two most recent
-observed active work units. Busy, unobserved, denied, failed and uncertain work
-retains authoritative evidence. The number of logical summary jobs defaults
-to four with at most five additional transport attempts per job under a shared
-120-second deadline. An unavailable capacity or count disables automatic
-compaction and gives an actionable manual error.
+The compact context contains a Target and records. The Target tracks the goal
+and current constraints. Each record describes an action and what changed.
+Atlas assigns record IDs and derives source coverage and native facts from the
+session. The provider counts proposed source chunks against a soft chunk
+budget and the hard model input limit. The generator returns a complete JSON
+batch with `processedThrough` and `done`. A continuation must advance the source
+cursor. Truncated output retries a smaller input within the same bounded job
+budget; malformed JSON is never applied. Completed original-item prefixes can
+be checkpointed when jobs run out; unfinished fragments remain raw.
+Each operation bounds continuations, summary jobs, retries and elapsed
+time. Only validated coverage can replace raw input.
+
+Record selection runs when the compact context exceeds its soft budget.
+Keep preserves record IDs, Drop removes derived content, and Join replaces
+records with new native IDs. Atlas validates the decisions against the supplied
+IDs, retains Target obligations and native status anchors and checks the whole request before
+publishing. The session retains original events. A verified request can still
+fit when protected context or operation limits prevent reaching the soft budget.
+The result and summary inspection report the overage. Source chunks and Join
+groups preserve parent/child owner boundaries and chronological placement. A
+successful execution read never changes a failed execution into success.
+
+Automatic compaction is opt-in. The defaults trigger at 90% of the effective
+input budget, use a 20% soft compact context budget and a 10% soft source chunk
+budget, and allow up to two selection rounds. The shared operation defaults to
+12 jobs, up to five additional transport attempts per job, and a 120-second
+deadline. Desktop Compaction Settings can override all controls globally or by
+provider source and requested model. CLI and desktop use the same saved policy
+and prioritize the scoped policy, global policy, then agent defaults.
+Capacity and token accounting must be available to verify fit.
+See [provider Settings](model-providers.md#compaction-policy-settings).
 
 A transient failure during the initial token count retries the same source
 prefix. After counting succeeds the planner applies the session safety margin,
@@ -81,7 +103,7 @@ The provider receives the replacement at its logical position. The raw transcrip
 and execution records remain available. Current input and pending wakeup controls
 remain in the live envelope. The planner rechecks the complete final request,
 including newer worker state. If a summary fails and the original request fits,
-chat can continue with a warning. An overflow stops before chat inference. Candidate ranking favors larger spans and keeps chronology within comparable sizes. A nonreducing proposal consumes one logical job and leaves previously useful candidate nodes staged.
+chat can continue with a warning. An overflow stops before chat inference. A nonreducing proposal consumes its job budget and leaves previously useful candidate nodes staged.
 Further transport attempts reuse the staged candidate and failed eligible
 sources are suppressed for the turn until the selection changes.
 

@@ -19,3 +19,10 @@ test("summary usage stays separate and shows unknown attempts even after failed 
  view.update({sessionId:"a",view:{...checkpoint,checkpointId:null,roots:[],lastOperationStatus:"failed",lastOperationUsage:[{model:"summary-model",inputTokens:120,outputTokens:20,totalTokens:140},null]},error:null,busy:false});
  expect(view.element.hidden).toBe(false);expect(view.element.textContent).toContain("Summary usage: 120 input · 20 output");expect(view.element.textContent).toContain("1 attempt with unavailable usage");
 });
+
+ test("record inspector renders Target and action/change without source claims",()=>{
+ const view=createEventCompactionView(()=>{});
+ const recordView={...checkpoint,roots:[{...checkpoint.roots[0],summary:{...checkpoint.roots[0].summary,recordContext:{target:"Fix login",records:[{id:"r1",action:"Bound retry",change:"Changed src/auth.rs; not tested <script>bad</script>"}]}}}]};
+ view.update({sessionId:"a",view:recordView,error:null,busy:false});
+ expect(view.element.textContent).toContain("Fix login");expect(view.element.textContent).toContain("Bound retry");expect(view.element.textContent).toContain("src/auth.rs");expect(view.element.textContent).not.toContain("Events 2–8");expect(view.element.querySelector("script")).toBeNull();
+ });

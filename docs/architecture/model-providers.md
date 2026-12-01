@@ -145,3 +145,16 @@ superseded evidence only for an already active session. Retries preserve the
 pending context and completed tool results and never invoke tools again. After
 exhaustion preserve activated incomplete work, return failure with its saved
 identity, and wait for user input. No retries after Stop/final/restart.
+
+## Compaction policy settings
+
+The optional `compaction` settings record stores a global policy and independent
+policies keyed by provider source ID and requested model ID. Policy fields use
+the same snake_case names as [the bundled policy](../../config/event-compaction.toml).
+Missing policies inherit. Runtime construction selects the requested model's
+saved policy first, then the saved global policy, then the agent definition.
+CLI, desktop, and child runtimes share this precedence. Each runtime keeps its
+resolved policy for the active request. Newly constructed runtimes use saved
+edits. Changing the endpoint or requested model selects that identity's policy
+without carrying over another scope's overrides. Settings updates validate and
+publish atomically, and a targeted change or clear preserves all other scopes.

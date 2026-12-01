@@ -1,11 +1,11 @@
 use super::{
-    checkpoint::{Checkpoint, Node, StructuredSummary},
+    checkpoint::{Checkpoint, Node},
     items, CompactionDepth, EventCompactionPolicy, Frontier, Item,
 };
 use crate::{
     agents::{Agent, AgentRequest},
     conversations::{CompactionProgress, ConversationMessage},
-    models::{ModelUsage, RetryPolicy, SummaryRequest},
+    models::RetryPolicy,
     runtime::context::ContextPreparationRequest,
     sessions::SessionJournal,
 };
@@ -182,73 +182,6 @@ impl Operation<'_> {
                 }
             })
     }
-    fn summarize(
-        &self,
-        src: &[Item],
-        children: &[&Node],
-        max: u64,
-        input_budget: u64,
-        usage: &mut Vec<Option<ModelUsage>>,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<Node, String> {
-        let sources = if children.is_empty() {
-            src.iter().map(|i|json!({"itemId":i.id,"message":i.message,"fact":i.fact,"observationProvenance":i.provenance})).collect()
-        } else {
-            children.iter().map(|n|json!({"childId":n.id,"summary":n.summary,"sourceItemIds":n.source_item_ids})).collect::<Vec<_>>()
-        };
-        let content=json!({"sources":sources,"requiredFactIds":src.iter().filter_map(|i|i.fact.as_ref()).collect::<Vec<_>>()}).to_string();
-        let request = SummaryRequest {
-            system_prompt: include_str!("../../../config/event-summary-prompt.md"),
-            content: &content,
-            max_output_tokens: max,
-        };
-        let count = self
-            .agent
-            .estimate_summary_with_control(&request, stop)?
-            .ok_or("Summary token accounting unavailable")?;
-        if count.tokens >= input_budget {
-            return Err("Summary source exceeds model capacity".into());
-        }
-        for attempt in 0..=self.retry.max_retries.min(self.policy.max_retries_per_job) {
-            if stop() {
-                return Err("Compaction interrupted or deadline reached".into());
-            }
-            match self.agent.summarize_with_control(&request, stop) {
-                Ok(reply) => {
-                    let output_tokens = reply.usage.as_ref().map(|u| u.output_tokens);
-                    usage.push(reply.usage);
-                    if stop() {
-                        return Err("Compaction interrupted or deadline reached".into());
-                    }
-                    if reply.finish_reason != "stop" {
-                        return Err("Summary generation did not finish completely".into());
-                    }
-                    if output_tokens.is_some_and(|n| n > max) {
-                        return Err("Summary exceeds output allowance".into());
-                    }
-                    let mut raw: Value = serde_json::from_str(&reply.content)
-                        .map_err(|_| "Invalid structured summary JSON")?;
-                    SessionJournal::sanitize_derived(&mut raw);
-                    let summary: StructuredSummary = serde_json::from_value(raw)
-                        .map_err(|_| "Invalid structured summary schema")?;
-                    return Node::new(src, children, summary);
-                }
-                Err(e)
-                    if self.agent.is_retryable_error(&e)
-                        && attempt
-                            < self.retry.max_retries.min(self.policy.max_retries_per_job) =>
-                {
-                    usage.push(None);
-                    self.retry.wait(attempt + 1, stop)?;
-                }
-                Err(e) => {
-                    usage.push(None);
-                    return Err(e);
-                }
-            }
-        }
-        Err("Summary retry budget exhausted".into())
-    }
 }
 fn job<'a>(
     src: &'a [Item],
@@ -266,6 +199,9 @@ fn job<'a>(
             .copied()
     };
     for three in roots.windows(3) {
+        if three.iter().any(|n| n.summary.record_context.is_some()) {
+            continue;
+        }
         let (Some(a), Some(b), Some(c)) = (
             positions(&three[0]),
             positions(&three[1]),
@@ -279,7 +215,7 @@ fn job<'a>(
             && b + three[1].source_item_ids.len() == c
         {
             let span = &src[a..c + three[2].source_item_ids.len()];
-            if !span.iter().any(|i| i.pinned)
+            if !span.iter().any(|i| i.pinned || i.owner != span[0].owner)
                 && span.iter().all(|i| {
                     (Some(i.turn.as_str()) == active) == (Some(span[0].turn.as_str()) == active)
                 })
@@ -314,7 +250,7 @@ fn job<'a>(
         let mut end = start;
         let mut bytes = 0;
         while let Some(j) = src.get(end) {
-            if !eligible(j) || i.turn != j.turn {
+            if !eligible(j) || i.turn != j.turn || i.owner != j.owner {
                 break;
             }
             let size = j.message.content.len();
@@ -327,7 +263,8 @@ fn job<'a>(
         let span = &src[start..end];
         // Similar-sized spans retain chronology so successive triples stay adjacent.
         let rank = bytes.checked_ilog2().map_or(0, |n| n + 1);
-        if rank > largest
+        if best.is_none()
+            && rank > largest
             && (Some(i.turn.as_str()) != active
                 || span.iter().any(|i| i.kind == "context_evidence"))
         {
@@ -337,6 +274,51 @@ fn job<'a>(
         start = end;
     }
     best
+}
+
+// Group only adjacent record coverage, never crossing raw input, pins or steering.
+fn record_job<'a>(
+    src: &'a [Item],
+    roots: &'a [Node],
+    skipped: &HashSet<String>,
+    active: Option<&str>,
+) -> Option<(&'a [Item], Vec<&'a Node>)> {
+    let mut group = vec![];
+    let mut start = 0;
+    let mut end = 0;
+    for node in roots {
+        let Some(pos) = src
+            .iter()
+            .position(|i| node.source_item_ids.first() == Some(&i.id))
+        else {
+            continue;
+        };
+        let next = pos + node.source_item_ids.len();
+        let eligible = node
+            .summary
+            .record_context
+            .as_ref()
+            .is_some_and(|c| c.records.iter().any(|r| !skipped.contains(&r.id)))
+            && !src[pos..next]
+                .iter()
+                .any(|i| i.pinned || i.owner != src[pos].owner)
+            && (group.is_empty()
+                || (src[pos].owner == src[start].owner
+                    && (Some(src[pos].turn.as_str()) == active)
+                        == (Some(src[start].turn.as_str()) == active)));
+        if !eligible || (!group.is_empty() && pos != end) {
+            if !group.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if group.is_empty() {
+            start = pos;
+        }
+        end = next;
+        group.push(node);
+    }
+    (!group.is_empty()).then(|| (&src[start..end], group))
 }
 
 pub(crate) fn operate(
@@ -509,8 +491,38 @@ pub(crate) fn operate(
     } else {
         String::new()
     };
+    let compact_pressure = if manual
+        && base
+            .view
+            .roots
+            .iter()
+            .any(|n| n.summary.record_context.is_some())
+    {
+        let content = json!(base
+            .view
+            .roots
+            .iter()
+            .filter(|n| n.summary.record_context.is_some())
+            .map(|n| n.summary.visible())
+            .collect::<Vec<_>>())
+        .to_string();
+        op.agent
+            .estimate_summary_with_control(
+                &crate::models::SummaryRequest {
+                    system_prompt: "",
+                    content: &content,
+                    max_output_tokens: p
+                        .merge_output_tokens
+                        .min(output.unwrap_or(p.merge_output_tokens)),
+                },
+                op.interrupted,
+            )?
+            .is_some_and(|e| e.tokens > hard.saturating_mul(p.compact_budget_percent) / 100)
+    } else {
+        false
+    };
     let run = if manual {
-        op.depth == CompactionDepth::Deep || count > target
+        op.depth == CompactionDepth::Deep || count > target || compact_pressure
     } else {
         p.auto_enabled && pressure && state.failed.as_ref() != Some(&signature)
     };
@@ -531,7 +543,10 @@ pub(crate) fn operate(
         }
         return Ok(initial);
     }
-    if job(src, &base.view.roots, op.turn, usize::MAX, &HashSet::new()).is_none() {
+    if job(src, &base.view.roots, op.turn, usize::MAX, &HashSet::new()).is_none()
+        && (!compact_pressure
+            || record_job(src, &base.view.roots, &HashSet::new(), op.turn).is_none())
+    {
         if count >= hard {
             return Err("Request exceeds model context; protected input and pending work cannot be compacted".into());
         }
@@ -558,42 +573,177 @@ pub(crate) fn operate(
         let mut current = base.clone();
         let mut after = count;
         let mut skipped = HashSet::new();
+        let mut jobs_used = 0;
+        let mut selection_round = 0;
+        let mut selected_nodes = HashSet::new();
+        let compact_budget = hard.saturating_mul(p.compact_budget_percent) / 100;
         for k in 0..p.max_summary_jobs {
             if stop() {
                 return Err("Compaction interrupted or deadline reached".into());
             }
-            let Some((span, children)) = job(
-                src,
-                &current.view.roots,
-                op.turn,
-                budget as usize / 2,
-                &skipped,
-            ) else {
+            if jobs_used >= p.max_summary_jobs {
+                break;
+            }
+            let compact_payload = json!(current
+                .view
+                .roots
+                .iter()
+                .filter(|n| n.summary.record_context.is_some())
+                .map(|n| n.summary.visible())
+                .collect::<Vec<_>>());
+            let max = p
+                .merge_output_tokens
+                .min(output.ok_or("Summary output capacity unknown")?);
+            let summary_input = combined
+                .map(|c| c.saturating_sub(max))
+                .into_iter()
+                .chain(independent_input)
+                .min()
+                .ok_or("Summary input capacity unknown")?;
+            let probe = super::record_ops::Calls {
+                op,
+                usage: &mut usage,
+                used: &mut jobs_used,
+                stop: &stop,
+                max,
+                input_budget: summary_input,
+            };
+            let compact_tokens = if compact_payload.as_array().is_some_and(|a| a.is_empty()) {
+                0
+            } else {
+                probe.count("", &compact_payload)?
+            };
+            let needs_cleanup =
+                compact_tokens > compact_budget && selection_round < p.selection_rounds;
+            if k > 0 && after <= target && op.depth == CompactionDepth::Normal && !needs_cleanup {
+                break;
+            }
+            let wanted = compact_tokens
+                .saturating_sub(compact_budget.saturating_mul(p.headroom_percent) / 100)
+                .saturating_mul(p.packing_factor);
+            let cleanup = if needs_cleanup {
+                if let Some((span, group)) =
+                    record_job(src, &current.view.roots, &selected_nodes, op.turn)
+                {
+                    let mut lo = 1;
+                    let mut hi = group.len();
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        let payload = json!(group[..mid]
+                            .iter()
+                            .map(|n| n.summary.visible())
+                            .collect::<Vec<_>>());
+                        if probe.count("", &payload)? >= wanted {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    let length = group[..lo]
+                        .iter()
+                        .map(|n| n.source_item_ids.len())
+                        .sum::<usize>();
+                    Some((&span[..length], group[..lo].to_vec()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let selecting = cleanup.is_some();
+            let Some((span, children)) = cleanup.or_else(|| {
+                job(
+                    src,
+                    &current.view.roots,
+                    op.turn,
+                    budget as usize / 2,
+                    &skipped,
+                )
+            }) else {
                 break;
             };
             (op.progress)(CompactionProgress {
                 completed_blocks: k,
                 total_blocks: p.max_summary_jobs,
             });
-            let max = (if children.is_empty() {
-                p.leaf_output_tokens
-            } else {
+            let max = if selecting || !children.is_empty() {
                 p.merge_output_tokens
-            })
+            } else {
+                p.leaf_output_tokens
+            }
             .min(output.ok_or("Summary output capacity unknown")?);
-            let node = op.summarize(
-                span,
-                &children,
+            let summary_input = combined
+                .map(|c| c.saturating_sub(max))
+                .into_iter()
+                .chain(independent_input)
+                .min()
+                .ok_or("Summary input capacity unknown")?;
+            let span_start = src.iter().position(|i| i.id == span[0].id).unwrap_or(0);
+            let previous_target = current
+                .view
+                .roots
+                .iter()
+                .filter(|n| {
+                    src.iter()
+                        .position(|i| n.source_item_ids.last() == Some(&i.id))
+                        .is_some_and(|pos| pos < span_start)
+                })
+                .filter_map(|n| n.summary.record_context.as_ref().map(|c| c.target.as_str()))
+                .next_back()
+                .unwrap_or("");
+            let mut calls = super::record_ops::Calls {
+                op,
+                usage: &mut usage,
+                used: &mut jobs_used,
+                stop: &stop,
                 max,
-                combined
-                    .map(|c| c.saturating_sub(max))
-                    .into_iter()
-                    .chain(independent_input)
-                    .min()
-                    .ok_or("Summary input capacity unknown")?,
-                &mut usage,
-                &stop,
-            )?;
+                input_budget: summary_input,
+            };
+            let generated = if selecting {
+                let result = calls.select(
+                    span,
+                    &children,
+                    compact_budget,
+                    selection_round,
+                    &selected_nodes,
+                );
+                selection_round += 1;
+
+                result
+            } else {
+                calls.summarize(
+                    span,
+                    &children,
+                    hard.saturating_mul(p.chunk_budget_percent) / 100,
+                    previous_target,
+                )
+            };
+            let node = match generated {
+                Ok(node) => node,
+                Err(_) if !cp.new_nodes.is_empty() && !(op.interrupted)() => break,
+                Err(error) => return Err(error),
+            };
+            if selecting {
+                let old_ids = children
+                    .iter()
+                    .flat_map(|n| {
+                        n.summary
+                            .record_context
+                            .as_ref()
+                            .into_iter()
+                            .flat_map(|c| c.records.iter().map(|r| r.id.as_str()))
+                    })
+                    .collect::<HashSet<_>>();
+                selected_nodes.extend(
+                    node.summary
+                        .record_context
+                        .as_ref()
+                        .into_iter()
+                        .flat_map(|c| c.records.iter())
+                        .filter(|r| !old_ids.contains(r.id.as_str()))
+                        .map(|r| r.id.clone()),
+                );
+            }
             let mut trial = current.clone();
             trial.view.roots.retain(|n| !node.children.contains(&n.id));
             trial.view.roots.push(node.clone());
@@ -615,10 +765,20 @@ pub(crate) fn operate(
             }
             current = trial;
             cp.node_digests.push(super::digest(&node));
+            if node.summary.record_context.is_some() {
+                cp.schema_version = 2;
+            }
             cp.new_nodes.push(node);
             cp.root_node_ids = current.view.roots.iter().map(|n| n.id.clone()).collect();
             after = next;
-            if after <= target && op.depth == CompactionDepth::Normal {
+            if after <= target
+                && op.depth == CompactionDepth::Normal
+                && current
+                    .view
+                    .roots
+                    .iter()
+                    .all(|n| n.summary.record_context.is_none())
+            {
                 break;
             }
         }
@@ -744,6 +904,36 @@ fn publish(
         selection.frontier.view.input_before = Some(cp.input_before);
         selection.frontier.view.input_after = Some(after);
         selection.frontier.view.target_reached = Some(cp.target_reached);
+        if verified
+            .view
+            .roots
+            .iter()
+            .any(|n| n.summary.record_context.is_some())
+        {
+            let content = json!(verified
+                .view
+                .roots
+                .iter()
+                .filter(|n| n.summary.record_context.is_some())
+                .map(|n| n.summary.visible())
+                .collect::<Vec<_>>())
+            .to_string();
+            let compact_count = op
+                .agent
+                .estimate_summary_with_control(
+                    &crate::models::SummaryRequest {
+                        system_prompt: "",
+                        content: &content,
+                        max_output_tokens: reserve.unwrap_or(op.policy.merge_output_tokens),
+                    },
+                    stop,
+                )?
+                .ok_or("Compact budget count unavailable")?
+                .tokens;
+            cp.compact_budget_reached =
+                Some(compact_count <= hard.saturating_mul(op.policy.compact_budget_percent) / 100);
+            selection.frontier.view.compact_budget_reached = cp.compact_budget_reached;
+        }
         if after >= hard || after >= cp.input_before {
             return Err("Compacted request no longer fits".into());
         }
@@ -767,6 +957,9 @@ fn publish(
                 "Compacted context from {} to {} input tokens",
                 cp.input_before, after
             );
+            if cp.compact_budget_reached == Some(false) {
+                selection.message.push_str(". Compact soft budget not reached; required context retained and complete request fits");
+            }
             if !op
                 .request
                 .tools
@@ -788,7 +981,10 @@ mod tests {
     use super::*;
     use crate::{
         agents::{LocalAgent, LocalAgentDefinition},
-        models::{ModelLimits, ModelProvider, ModelRequest, SummaryResponse, TokenEstimate},
+        models::{
+            ModelLimits, ModelProvider, ModelRequest, SummaryRequest, SummaryResponse,
+            TokenEstimate,
+        },
         observability::ObservabilityConfig,
         sessions::SessionStore,
     };
@@ -832,8 +1028,12 @@ mod tests {
                 self.cancel.set(true)
             }
             let payload: Value = serde_json::from_str(r.content).unwrap();
-            let id = &payload["sources"][0]["itemId"];
-            Ok(SummaryResponse{content:json!({"intent":[{"text":"old work","sources":[id],"evidence":"reported"}],"constraints":[],"decisions":[],"actions":[],"verification":[],"unresolved":[],"remaining":[],"references":[id],"requiredFactIds":payload["requiredFactIds"]}).to_string(),finish_reason:"stop".into(),usage:None})
+            let last = payload["sources"].as_array().unwrap().last().unwrap();
+            let id = last["itemId"]
+                .as_str()
+                .or_else(|| last["childId"].as_str())
+                .unwrap();
+            Ok(SummaryResponse{content:json!({"target":"old work","records":[{"action":"Retain work","change":"old work"}],"processedThrough":id,"done":true}).to_string(),finish_reason:"stop".into(),usage:None})
         }
     }
     #[test]
@@ -926,5 +1126,67 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn leaf_and_cleanup_jobs_do_not_mix_parent_and_child_owners() {
+        use crate::conversations::{ConversationMessage, MessageRole};
+        let time = chrono::Utc::now();
+        let items = (1..=2)
+            .map(|seq| {
+                let e = crate::sessions::SessionEvent {
+                    session_id: Default::default(),
+                    turn_id: "same-turn".into(),
+                    sequence: seq,
+                    timestamp: time,
+                    kind: "assistant".into(),
+                    version: 1,
+                    truncated: false,
+                    data: json!({"agentRunId":if seq==1{"parent"}else{"child"},"content":"work"}),
+                };
+                Item::new(
+                    &e,
+                    "/content",
+                    ConversationMessage {
+                        role: MessageRole::Assistant,
+                        created_at: time,
+                        content: "work".into(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            job(&items, &[], None, usize::MAX, &HashSet::new())
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+        let nodes = items
+            .iter()
+            .map(|i| {
+                Node::new(
+                    std::slice::from_ref(i),
+                    &[],
+                    super::super::checkpoint::StructuredSummary::from_records(
+                        super::super::RecordContext {
+                            target: "goal".into(),
+                            records: vec![super::super::Record::new(
+                                "inspect".into(),
+                                "read file".into(),
+                            )],
+                        },
+                        std::slice::from_ref(i),
+                    ),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            record_job(&items, &nodes, &HashSet::new(), None)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
     }
 }

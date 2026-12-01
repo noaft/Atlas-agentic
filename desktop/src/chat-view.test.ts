@@ -1007,7 +1007,7 @@ test("Settings replaces chat navigation with category pages and returns to the s
   const sidebar = root.querySelector<HTMLElement>("[data-sidebar]")!;
   expect(sidebar.querySelector("[data-conversation-list]")).toBeNull();
   expect([...sidebar.querySelectorAll("[data-settings-category]")].map(button=>button.textContent?.trim())).toEqual([
-    "Models & providers","MCP connections","Skills","Workspace","Permissions",
+    "Models & providers","Compaction","MCP connections","Skills","Workspace","Permissions",
   ]);
   const key = root.querySelector<HTMLInputElement>("[data-settings-api-key]")!;
   key.value="private-unsaved-key";key.focus();key.dispatchEvent(new Event("input",{bubbles:true}));

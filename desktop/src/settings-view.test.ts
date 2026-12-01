@@ -48,6 +48,15 @@ function fixture(currentSettings = settings) {
     loadSettings: async () => currentSettings,
     saveSettings: async (input: SaveSettingsInput) => {
       saves.push(input);
+      const compaction = structuredClone(currentSettings.compaction);
+      if (compaction && input.compaction) {
+        if (input.compaction.global) compaction.global = input.compaction.global.policy;
+        for (const {sourceId, model, policy} of input.compaction.models) {
+          if (policy) (compaction.models[sourceId] ??= {})[model] = policy;
+          else delete compaction.models[sourceId]?.[model];
+        }
+        currentSettings = {...currentSettings, compaction};
+      }
       return { ...currentSettings, apiKeySource: "settings" as const };
     },
     listModels: async () => [],
@@ -609,4 +618,58 @@ test("fresh discovery at an edited endpoint displays only that endpoint's report
   expect(modelLimitInput(root, "Model context limit (tokens)").value).toBe("128000");
   expect(modelLimitInput(root, "Model output limit (tokens)").value).toBe("8192");
   expect(store.getState().settingsDraft?.modelLimits).toEqual({});
+});
+
+test("compaction settings save global and scoped policies and discard subsequent edits", async () => {
+  const { root, store, saves } = fixture({
+    ...settings, provider: "deepseek", source: {provider: "deepseek", sourceId: "source-a"},
+    compaction: {global: null, models: {}},
+    compactionDefaults: {
+      auto_enabled: false, trigger_percent: 90, target_percent: 50,
+      compact_budget_percent: 20, chunk_budget_percent: 10, packing_factor: 2,
+      headroom_percent: 80, selection_rounds: 2, max_continuations: 4,
+      recent_exchanges: 2, recent_work_units: 2, leaf_output_tokens: 1536,
+      merge_output_tokens: 2048, max_summary_jobs: 12, max_retries_per_job: 5,
+      operation_deadline_seconds: 120, next_input_reserve_tokens: 2048, safety_margin_tokens: 0,
+    },
+  });
+  await store.initialize();
+  store.openSettings();
+  store.selectSettingsSection("compaction");
+  const render = () => renderSettings(root, store.getState(), store);
+  const editTrigger = (value: string) => {
+    const input = root.querySelector<HTMLInputElement>('[data-compaction-field="trigger_percent"]');
+    expect(input).toBeTruthy();
+    input!.value = value;
+    input!.dispatchEvent(new Event("input", {bubbles: true}));
+  };
+  render();
+  editTrigger("92");
+  const scope = root.querySelector<HTMLSelectElement>("[data-compaction-scope]")!;
+  scope.value = "model";
+  scope.dispatchEvent(new Event("change", {bubbles: true}));
+  editTrigger("94");
+  expect(store.hasSettingsChanges()).toBe(true);
+  await store.saveSettings({stayInSettings: true});
+  expect(saves[0].compaction?.global?.policy?.trigger_percent).toBe(92);
+  expect(saves[0].compaction?.models[0]).toMatchObject({
+    sourceId: "source-a", model: "deepseek-flash", policy: {trigger_percent: 94},
+  });
+  render();
+  editTrigger("100");
+  await store.saveSettings({stayInSettings: true});
+  expect(store.getState().settingsErrorMessage).toContain("Compaction settings");
+  expect(saves).toHaveLength(1);
+  store.discardSettingsChanges();
+  render();
+  expect(root.querySelector<HTMLInputElement>('[data-compaction-field="trigger_percent"]')?.value).toBe("94");
+  expect(store.hasSettingsChanges()).toBe(false);
+
+  root.querySelector<HTMLButtonElement>("[data-compaction-reset]")!.click();
+  updateSettingsChrome(root, store.getState(), store);
+  expect(root.querySelector<HTMLInputElement>('[data-compaction-field="trigger_percent"]')?.value).toBe("92");
+  await store.saveSettings({stayInSettings: true});
+  expect(saves[1].compaction).toEqual({
+    models: [{sourceId: "source-a", model: "deepseek-flash", policy: null}],
+  });
 });

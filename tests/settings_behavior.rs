@@ -394,3 +394,108 @@ fn invalid_command_concurrency_limits_cannot_be_saved() {
     }
     assert!(!data.path().join("settings.json").exists());
 }
+
+#[test]
+fn compaction_policy_reloads_with_model_and_endpoint_precedence() {
+    let data = tempdir().unwrap();
+    let store = SettingsStore::at(data.path().join("settings.json"));
+    let mut saved = store.load().unwrap();
+    let effective = saved.resolve_with(|_| None).unwrap();
+    assert!(effective.compaction_policy_for(&effective.model).is_none());
+    let source_id = effective.source.unwrap().source_id;
+    let global = atlas_agentic::sessions::compaction::EventCompactionPolicy {
+        auto_enabled: true,
+        ..Default::default()
+    };
+    let model_policy = atlas_agentic::sessions::compaction::EventCompactionPolicy {
+        trigger_percent: 96,
+        ..global.clone()
+    };
+    saved.compaction.global = Some(global.clone());
+    saved
+        .compaction
+        .models
+        .entry(source_id)
+        .or_default()
+        .insert(effective.model.clone(), model_policy.clone());
+    store.save(&saved).unwrap();
+    let mut effective = store.load().unwrap().resolve_with(|_| None).unwrap();
+    assert_eq!(
+        effective.compaction_policy_for(&effective.model),
+        Some(&model_policy)
+    );
+    assert_eq!(
+        effective.compaction_policy_for("different-model"),
+        Some(&global)
+    );
+    effective = store
+        .load()
+        .unwrap()
+        .resolve_with(|name| {
+            (name == "DEEPSEEK_BASE_URL").then(|| "https://another.example".into())
+        })
+        .unwrap();
+    assert_eq!(
+        effective.compaction_policy_for(&effective.model),
+        Some(&global)
+    );
+
+    assert!(store
+        .update(|settings| {
+            settings
+                .compaction
+                .global
+                .as_mut()
+                .unwrap()
+                .selection_rounds = 3;
+            Ok(())
+        })
+        .is_err());
+    assert_eq!(store.load().unwrap().compaction.global, Some(global));
+}
+
+#[test]
+fn compaction_patch_clears_only_its_scope_and_preserves_unrelated_provider_edits() {
+    use atlas_agentic::settings::{providers::source_for, ProviderId};
+
+    let data = tempdir().unwrap();
+    let store = SettingsStore::at(data.path().join("settings.json"));
+    let source_a = source_for(ProviderId::OpenaiCompatible, "https://a.example").unwrap();
+    let source_b = source_for(ProviderId::OpenaiCompatible, "https://b.example").unwrap();
+    let policy = atlas_agentic::sessions::compaction::EventCompactionPolicy::default();
+    let initial = serde_json::json!({
+        "global": {"policy": &policy},
+        "models": [
+            {"sourceId": source_a.source_id, "model": "shared", "policy": &policy},
+            {"sourceId": source_b.source_id, "model": "shared", "policy": &policy},
+        ],
+    });
+    store
+        .update(|saved| {
+            saved
+                .compaction
+                .apply(serde_json::from_value(initial).unwrap())
+        })
+        .unwrap();
+    store
+        .update(|saved| {
+            saved.deepseek.model = "changed".into();
+            saved.compaction.apply(
+                serde_json::from_value(serde_json::json!({
+                    "global": {"policy": null},
+                    "models": [{"sourceId": source_a.source_id, "model": "shared", "policy": null}],
+                }))
+                .unwrap(),
+            )
+        })
+        .unwrap();
+
+    let saved = store.load().unwrap();
+    assert!(saved.compaction.global.is_none());
+    assert!(!saved.compaction.models.contains_key(&source_a.source_id));
+    assert_eq!(
+        saved.compaction.models[&source_b.source_id]["shared"],
+        policy
+    );
+    assert_eq!(saved.deepseek.model, "changed");
+}

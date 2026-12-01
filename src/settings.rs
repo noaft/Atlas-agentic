@@ -19,8 +19,10 @@ use crate::{permissions::PermissionMode, process_limits::ProcessLimits};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+mod compaction;
 mod migration;
 pub mod providers;
+pub use compaction::{CompactionSettings, CompactionSettingsPatch};
 pub use providers::{
     ModelSource, ProviderCapabilities, ProviderId, ProviderSettings, ScopedModelLimits,
 };
@@ -47,6 +49,8 @@ pub struct AtlasSettings {
     pub permissions: PermissionSettings,
     #[serde(default)]
     pub processes: ProcessLimits,
+    #[serde(default)]
+    pub compaction: CompactionSettings,
 }
 
 impl fmt::Debug for AtlasSettings {
@@ -74,6 +78,7 @@ impl Default for AtlasSettings {
             workspace: WorkspaceSettings::default(),
             permissions: PermissionSettings::default(),
             processes: ProcessLimits::default(),
+            compaction: CompactionSettings::default(),
         }
     }
 }
@@ -84,6 +89,7 @@ impl AtlasSettings {
             return Err(format!("unsupported settings version: {}", self.version));
         }
         self.processes.validate()?;
+        self.compaction.validate()?;
         for (id, profile) in &self.providers {
             profile.validate(ProviderId::parse(id)?)?;
         }
@@ -178,6 +184,7 @@ impl AtlasSettings {
             default_workspace: self.workspace.default_path.clone(),
             default_permission_mode: self.permissions.default_mode,
             process_limits: self.processes,
+            compaction: self.compaction.clone(),
             environment_overrides: BTreeSet::new(),
         };
         if env_provider.is_some() {
@@ -265,6 +272,7 @@ pub struct EffectiveSettings {
     pub default_workspace: Option<PathBuf>,
     pub default_permission_mode: PermissionMode,
     pub process_limits: ProcessLimits,
+    pub compaction: CompactionSettings,
     pub environment_overrides: BTreeSet<SettingField>,
 }
 
@@ -293,6 +301,17 @@ impl fmt::Debug for EffectiveSettings {
 }
 
 impl EffectiveSettings {
+    pub fn compaction_policy_for(
+        &self,
+        model: &str,
+    ) -> Option<&crate::sessions::compaction::EventCompactionPolicy> {
+        self.source
+            .as_ref()
+            .and_then(|source| self.compaction.models.get(&source.source_id))
+            .and_then(|models| models.get(model))
+            .or(self.compaction.global.as_ref())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if !self.base_url.is_empty() {
             providers::normalize_url(&self.base_url)?;

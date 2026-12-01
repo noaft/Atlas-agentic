@@ -43,7 +43,7 @@ impl<'a> LiveFields<'a> {
     fn field(&mut self, row: &mut Value, key: &str, item: &Item) -> bool {
         if let Some(node) = self.nodes.get(item.id.as_str()) {
             row[key] = if self.emitted.insert(&node.id) {
-                json!({"type":"historical_atlas_summary","nodeId":node.id,"summary":node.summary})
+                json!({"type":"historical_atlas_summary","nodeId":node.id,"summary":node.summary.visible()})
             } else {
                 json!({"historicalSummaryRef":node.id})
             };

@@ -606,7 +606,9 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
 .settings-heading p { margin: 8px 0 25px; color: var(--muted); font-size: 12px; line-height: 1.7; }
 .settings-form { display: flex; flex: 1 1 auto; flex-direction: column; gap: 0; min-height: 0; }
 .settings-category-page { display: grid; align-content: start; gap: 20px; flex: 1 1 auto; min-width: 0; min-height: 0; padding: 0 max(36px, calc((100% - 760px) / 2)) 32px; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
-.settings-category-page[hidden], .settings-actions[hidden] { display: none; }
+.settings-category-page[hidden], .settings-actions[hidden], .settings-compaction-controls[hidden] { display: none; }
+.settings-compaction-controls { display: grid; gap: 16px; min-width: 0; padding: 0; border: 0; }
+.settings-compaction-controls legend { margin-bottom: 12px; font-size: 13px; font-weight: 600; }
 .settings-card { display: grid; gap: 18px; min-width: 0; padding: 24px; border: 1px solid var(--border); border-radius: 13px; background: var(--surface); }
 .settings-card h2 { margin: 0; color: var(--ink); font-size: 14px; font-weight: 650; }
 .settings-card > .settings-hint { margin: -9px 0 0; }

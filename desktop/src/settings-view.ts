@@ -1,7 +1,8 @@
+import { compactionControls, compactionSettingsScope } from "./settings-compaction";
 import { settingsModelLimits } from "./settings-model-limits";
 import { DEFAULT_PROCESS_LIMITS, MAX_COMMANDS_PER_CHAT, MAX_COMMANDS_TOTAL } from "./process-limits";
 import type { ChatStore } from "./chat-state";
-import type { ChatState, SettingsSection } from "./types";
+import type { ChatState, CompactionPolicy, SettingsSection } from "./types";
 import { createMcpSettingsPanel, type McpSettingsPanel } from "./mcp-settings";
 import { createSkillsSettingsPanel, type SkillsSettingsPanel } from "./skills-settings";
 
@@ -10,6 +11,7 @@ const skillsPanels = new WeakMap<ChatStore, SkillsSettingsPanel>();
 
 export const settingsSections: Record<SettingsSection, { title: string; subtitle: string }> = {
   models: { title: "Models & providers", subtitle: "Choose how Atlas connects to your models." },
+  compaction: { title: "Compaction", subtitle: "Set when Atlas compacts conversations and how much context it keeps." },
   connections: { title: "MCP connections", subtitle: "Manage the tools and services Atlas can connect to." },
   skills: { title: "Skills", subtitle: "Install and manage instructions Atlas can load for a task." },
   workspace: { title: "Workspace", subtitle: "Choose where new chats start working." },
@@ -34,6 +36,7 @@ export function updateSettingsChrome(container: HTMLElement, state: Readonly<Cha
   updateSettingsSection(container, state.settingsSection);
   updateModelLimitInputs(container, state);
   updateModelDiscovery(container, state);
+  updateCompactionInputs(container, state);
   mcpPanels.get(store)?.updateContext(store.mcpContext(), state.activeSessionId);
   skillsPanels.get(store)?.updateContext(store.skillContext(), state.activeSessionId, state.settingsSection === "skills");
   const saving = state.settingsStatus === "saving";
@@ -115,7 +118,7 @@ function settingsCard(title: string, description?: string): HTMLElement {
 
 function field(
   labelText: string,
-  input: HTMLInputElement,
+  input: HTMLInputElement | HTMLSelectElement,
   hint?: string,
 ): HTMLLabelElement {
   input.dataset.settingsField = labelText;
@@ -144,6 +147,95 @@ function inputFor(
   input.disabled = disabled;
   input.addEventListener("input", () => onInput(input.value));
   return input;
+}
+
+function updateCompactionInputs(container: HTMLElement, state: Readonly<ChatState>): void {
+  const panel = container.querySelector<HTMLElement>('[data-settings-section="compaction"]');
+  if (!panel) return;
+  const select = panel.querySelector<HTMLSelectElement>("[data-compaction-scope]")!;
+  const scope = compactionSettingsScope(state);
+  const policy = scope?.override ?? scope?.inherited;
+  const saving = state.settingsStatus === "saving";
+  select.value = state.compactionScope;
+  select.disabled = saving || !state.settings?.compactionDefaults;
+  const controls = panel.querySelector<HTMLFieldSetElement>("[data-compaction-controls]")!;
+  controls.hidden = !policy;
+  controls.disabled = saving || !policy;
+  const hint = panel.querySelector<HTMLElement>("[data-compaction-description]")!;
+  hint.textContent = !state.settings?.compactionDefaults
+    ? "Compaction settings are unavailable."
+    : !scope ? "Select a model and save its connection in Models & providers to edit a model policy."
+    : scope.kind === "model"
+      ? `Policy for ${scope.model} on the selected endpoint.`
+      : "The global policy applies to all models without a model policy.";
+  const reset = panel.querySelector<HTMLButtonElement>("[data-compaction-reset]")!;
+  reset.disabled = saving || !scope?.override;
+  reset.textContent = scope?.kind === "model" ? "Clear model policy" : "Reset to agent defaults";
+  if (!policy) return;
+  panel.querySelector<HTMLInputElement>('[data-compaction-field="auto_enabled"]')!.checked = policy.auto_enabled;
+  for (const [key] of compactionControls) {
+    const input = panel.querySelector<HTMLInputElement>(`[data-compaction-field="${key}"]`)!;
+    const value = Number.isFinite(policy[key]) ? String(policy[key]) : "";
+    if (input.value !== value && !(input === document.activeElement && input.valueAsNumber === policy[key])) {
+      input.value = value;
+    }
+  }
+}
+
+function compactionSection(store: ChatStore): HTMLElement {
+  const panel = document.createElement("section");
+  panel.dataset.settingsSection = "compaction";
+  panel.className = "settings-category-page";
+  const card = settingsCard("Compaction policy");
+  const select = document.createElement("select");
+  select.dataset.compactionScope = "";
+  for (const [value, text] of [["global", "Global"], ["model", "Selected model"]]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = text;
+    select.append(option);
+  }
+  select.addEventListener("change", () => store.selectCompactionScope(select.value === "model" ? "model" : "global"));
+  const hint = document.createElement("p");
+  hint.className = "settings-hint";
+  hint.dataset.compactionDescription = "";
+  const controls = document.createElement("fieldset");
+  controls.dataset.compactionControls = "";
+  controls.className = "settings-compaction-controls";
+  const legend = document.createElement("legend");
+  legend.textContent = "Policy controls";
+  controls.append(legend);
+  const update = (patch: Partial<CompactionPolicy>) => {
+    const scope = compactionSettingsScope(store.getState());
+    if (scope) store.updateCompactionPolicy({...(scope.override ?? scope.inherited), ...patch});
+  };
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.dataset.compactionField = "auto_enabled";
+  checkbox.dataset.settingsField = "Enable automatic compaction";
+  checkbox.addEventListener("change", () => update({auto_enabled: checkbox.checked}));
+  const auto = document.createElement("label");
+  auto.className = "settings-check";
+  auto.append(checkbox, "Enable automatic compaction");
+  controls.append(auto);
+  for (const [key, label, min, max] of compactionControls) {
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = "1";
+    input.dataset.compactionField = key;
+    input.addEventListener("input", () => update({[key]: input.valueAsNumber}));
+    controls.append(field(label, input, max === Number.MAX_SAFE_INTEGER ? undefined : `${min}–${max}`));
+  }
+  const reset = document.createElement("button");
+  reset.type = "button";
+  reset.className = "secondary-button";
+  reset.dataset.compactionReset = "";
+  reset.addEventListener("click", () => store.updateCompactionPolicy(null));
+  card.append(field("Policy scope", select), hint, controls, reset);
+  panel.append(card);
+  return panel;
 }
 
 export function renderSettings(
@@ -365,7 +457,7 @@ export function renderSettings(
   } else {
     const memoryHint = document.createElement("p");
     memoryHint.className = "settings-hint";
-    memoryHint.textContent = "Conversation memory sends all history until compaction. Auto-compact at 90%, preserve the latest 10 messages. Choose /compact from the task menu to compact manually.";
+    memoryHint.textContent = "Choose /compact from the task menu to compact manually. Set automatic triggers and budgets in Compaction.";
     limitsCard.append(memoryHint);
   }
   const setLimit = (key: "contextWindow" | "maxOutputTokens", value: string) => {
@@ -436,7 +528,7 @@ export function renderSettings(
   workspaceCard.append(workspaceBlock);
   workspaceSection.append(workspaceCard);
   modelSection.append(connectionCard, limitsCard);
-  form.append(modelSection, connectionsSection, skillsSection, workspaceSection, permissionsSection);
+  form.append(modelSection, compactionSection(store), connectionsSection, skillsSection, workspaceSection, permissionsSection);
 
   if (state.settingsErrorMessage) {
     const error = document.createElement("div");

@@ -620,18 +620,18 @@ context cursors and privacy. Defaults live in `config/observability.toml`;
 
 ### Compacting event context
 
-Use `atlas conversation compact <id>` to compact settled evidence in a saved chat;
-add `--deep` to attempt further leaf/three-node merges within the configured job
-and deadline budgets. On desktop, select **Compact context** in the slash task
-picker. The summary disclosure preserves the complete original transcript and
-shows the source event ranges; **Compact further** requests deep compaction.
+Use `atlas conversation compact <id>` to compact settled evidence in a saved
+chat. Add `--deep` to attempt further compaction within the policy's limits. On
+desktop, select **Compact context** in the slash task picker. The disclosure
+shows the Target and records; legacy summaries retain their source ranges.
+**Compact further** requests
+deep compaction.
 
-Automatic compaction is opt-in through the agent's `[event_compaction]` policy.
-Defaults are defined in `config/event-compaction.toml`: trigger 75%, target 50%,
-protect two recent exchanges and two observed work units, at most four summary
-jobs, five additional attempts per job and a 120-second operation deadline.
-Unknown model capacity must be configured before compacting. Compaction reduces
-model context, not the session file on disk. Original events, failures and unknown
-outcomes remain available; active work is never rerun. See the approved
-[event compaction design](../architecture/event-compaction.md) and current
-[session contract](../architecture/sessions.md).
+Automatic compaction is opt-in. In **Settings → Compaction**, set a global policy
+or edit the policy for the selected provider endpoint and model. The defaults
+use a 90% automatic trigger, a 20% compact context budget, and a 10% source chunk
+budget. CLI and desktop use the same saved settings. Configure the model capacity
+if the provider does not report it. Compaction reduces model input and keeps the
+original transcript, including failures and unknown outcomes, available to read.
+See the [current compaction contract](../architecture/conversations.md#building-model-input)
+and [session storage contract](../architecture/sessions.md).

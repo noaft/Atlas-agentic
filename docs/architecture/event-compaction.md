@@ -1,9 +1,13 @@
 # Thiết kế compact theo event cho Atlas
 
-**Trạng thái:** Đã duyệt ngày 28/11/2026. Triển khai chung cho CLI/desktop nằm trong `src/sessions/compaction/`; các hợp đồng runtime mô tả hành vi hiện tại.
-**Ngày:** 28/11/2026.
-**Nền tảng:** Một file session cho mỗi chat. Có compact thủ công; auto mặc định tắt và có thể bật qua cấu hình.
-**Phạm vi:** Desktop, CLI và runtime dùng chung; hỗ trợ compact giữa một root turn dài.
+**Trạng thái:** Đây là thiết kế đã duyệt ngày 28/11/2026, được giữ làm tài liệu
+lịch sử. Hợp đồng triển khai hiện hành mô tả Target, record, Keep/Drop/Join và
+các giới hạn trong [conversation](conversations.md#building-model-input), schema
+checkpoint trong [session](sessions.md), và cấu hình trong [User
+Settings](desktop-state.md#compaction-settings). Các mặc định, cấu trúc summary
+và fan-in của bản thiết kế cũ chỉ áp dụng cho bối cảnh của tài liệu này. Kiểm
+thử với provider giả kiểm tra việc giữ bằng chứng trong request kế tiếp.
+Benchmark chất lượng, chi phí và độ trễ với model production được hoãn.
 
 Đối chiếu với hợp đồng hiện hành: [session](sessions.md), [context hội thoại](conversations.md), [live input](live-chat-input.md), [wakeup](wakeup.md), [provider](model-providers.md), [delegation](delegated-agents.md). Thiết kế này được duyệt theo yêu cầu “Xong rồi triển khai đi bro”; trạng thái thực hiện được ghi riêng trong các hợp đồng hiện hành.
 

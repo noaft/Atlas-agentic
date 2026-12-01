@@ -1,3 +1,4 @@
+import { compactionSettingsScope, validCompactionPolicy } from "./settings-compaction";
 import { DEFAULT_PROCESS_LIMITS, validProcessLimits } from "./process-limits";
 import type { ProcessContext, ProcessCursor } from "./process-types";
 import type { McpOnboardingApi, McpContext } from "./mcp-types";
@@ -9,6 +10,7 @@ import type {
   TaskDescriptor,
   TaskResult,
   ChatState,
+  CompactionPolicy,
   ChatEvent,
   ChatSessionSummary,
   ConversationGroup,
@@ -81,6 +83,7 @@ const initialState = (): ChatState => ({
   settingsSection: "models",
   settings: null,
   settingsDraft: null,
+  compactionScope: "global",
   settingsStatus: "idle",
   settingsErrorMessage: null,
   availableModels: [],
@@ -988,6 +991,7 @@ export class ChatStore {
     const settings = this.state.settings;
     const draft = this.state.settingsDraft;
     if (!settings || !draft) return false;
+    if (draft.compaction?.global || draft.compaction?.models.length) return true;
     const baseline = draftFromSettings(settings);
     if (draft.selectedProvider !== baseline.selectedProvider ||
         draft.historyLimit !== baseline.historyLimit || draft.defaultPermissionMode !== baseline.defaultPermissionMode ||
@@ -1008,6 +1012,26 @@ export class ChatStore {
       return differs(current,{apiKey:"",clearApiKey:false,baseUrl:profile.baseUrl,model:profile.model,
         modelLimits:profile.modelLimits,capabilities:profile.capabilities,allowKeyless:profile.allowKeyless,requestOutputTokens:profile.requestOutputTokens});
     });
+  }
+
+  selectCompactionScope(compactionScope: ChatState["compactionScope"]): void {
+    this.update({compactionScope});
+  }
+
+  updateCompactionPolicy(policy: CompactionPolicy | null): void {
+    const scope = compactionSettingsScope(this.state);
+    const draft = this.state.settingsDraft;
+    if (!scope || !draft) return;
+    const existing = draft.compaction ?? {models: []};
+    if (scope.kind === "global") {
+      const global = JSON.stringify(policy) === JSON.stringify(scope.saved) ? undefined : {policy};
+      this.updateSettingsDraft({compaction: {...existing, global}});
+    } else {
+      const {sourceId, model} = scope;
+      const models = existing.models.filter(entry => entry.sourceId !== sourceId || entry.model !== model);
+      if (JSON.stringify(policy) !== JSON.stringify(scope.saved)) models.push({sourceId, model, policy});
+      this.updateSettingsDraft({compaction: {...existing, models}});
+    }
   }
 
   updateSettingsDraft(patch: Partial<SettingsDraft>): void {
@@ -1089,6 +1113,13 @@ export class ChatStore {
       this.update({settingsStatus: "error", settingsErrorMessage: "Concurrent commands must be whole numbers: 1–32 per chat and 1–128 across the app."});
       return;
     }
+    const compaction = draft.compaction;
+    if ([compaction?.global, ...(compaction?.models ?? [])].some(change =>
+      change?.policy && !validCompactionPolicy(change.policy))) {
+      this.update({settingsStatus: "error", settingsErrorMessage: "Compaction settings require whole numbers within the displayed ranges and a fallback target below the trigger."});
+      this.selectSettingsSection("compaction");
+      return;
+    }
     const token = ++this.settingsToken;
     const settingsOwner = this.state.activeSessionId;
     const previousDefault = usableDefaultWorkspace(this.state.settings);
@@ -1108,6 +1139,7 @@ export class ChatStore {
         defaultWorkspacePath: draft.defaultWorkspace?.path ?? null,
         defaultPermissionMode: draft.defaultPermissionMode,
         processLimits: {...processLimits},
+        ...(compaction?.global || compaction?.models.length ? {compaction} : {}),
       });
       if (token !== this.settingsToken) return;
       const nextDefault = usableDefaultWorkspace(settings);

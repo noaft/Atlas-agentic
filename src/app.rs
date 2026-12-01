@@ -106,11 +106,16 @@ pub fn build_dispatch_runtime(
 
 fn build_runtime_with_provider(
     workspace_root: &Path,
-    definition: LocalAgentDefinition,
+    mut definition: LocalAgentDefinition,
     settings: &EffectiveSettings,
     store: &SettingsStore,
     provider: Box<dyn ModelProvider>,
 ) -> Result<Runtime, String> {
+    if let Some(policy) =
+        settings.compaction_policy_for(provider.model_name().unwrap_or(&settings.model))
+    {
+        definition.event_compaction = policy.clone();
+    }
     let mut tools = build_default_tools(workspace_root, settings.process_limits)?;
     let skill_store = crate::skills::SkillStore::for_settings(store, workspace_root.to_path_buf())?;
     if let Ok(Some(tool)) = crate::tools::LoadSkillTool::new(&skill_store) {
@@ -220,6 +225,57 @@ mod tests {
         assert!(runtime
             .ask_stream("Never invoke parent inference", &mut |_| {})
             .is_err());
+    }
+
+    #[test]
+    fn runtime_uses_saved_policy_for_the_provider_requested_model() {
+        struct FakeProvider;
+        impl crate::models::ModelProvider for FakeProvider {
+            fn model_name(&self) -> Option<&str> {
+                Some("requested")
+            }
+            fn complete(&self, _: &crate::models::ModelRequest) -> Result<String, String> {
+                panic!("runtime construction must not call inference")
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let store = crate::settings::SettingsStore::at(workspace.path().join("settings.json"));
+        let mut definition =
+            crate::agents::LocalAgentDefinition::from_toml(include_str!("../agents/atlas.toml"))
+                .unwrap();
+        definition.event_compaction.trigger_percent = 91;
+        let mut settings = crate::settings::EffectiveSettings::default();
+        let source = settings.source.as_ref().unwrap().source_id.clone();
+        let model_policy = crate::sessions::compaction::EventCompactionPolicy {
+            trigger_percent: 95,
+            ..Default::default()
+        };
+        for (model_policy_enabled, expected_trigger) in [(false, 91), (true, 95)] {
+            if model_policy_enabled {
+                settings
+                    .compaction
+                    .models
+                    .entry(source.clone())
+                    .or_default()
+                    .insert("requested".into(), model_policy.clone());
+            }
+            let runtime = super::build_runtime_with_provider(
+                workspace.path(),
+                definition.clone(),
+                &settings,
+                &store,
+                Box::new(FakeProvider),
+            )
+            .unwrap();
+            assert_eq!(
+                runtime
+                    .default_agent()
+                    .unwrap()
+                    .event_compaction_policy()
+                    .trigger_percent,
+                expected_trigger
+            );
+        }
     }
 
     #[test]

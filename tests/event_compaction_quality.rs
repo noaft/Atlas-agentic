@@ -10,7 +10,11 @@ use atlas_agentic::{
     Runtime,
 };
 use serde_json::{json, Value};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 const QUESTIONS: [(&str, &str); 6] = [
     ("latest requirement", "Amendment B: use the offline checker"),
@@ -24,11 +28,13 @@ struct Extractive {
     calls: Rc<Cell<usize>>,
     input: Rc<Cell<usize>>,
     output: Rc<Cell<usize>>,
+    joins: Rc<Cell<usize>>,
+    chat_context: Rc<RefCell<String>>,
 }
 impl ModelProvider for Extractive {
     fn model_limits(&self) -> Result<Option<ModelLimits>, String> {
         Ok(Some(ModelLimits {
-            context_window: 200000,
+            context_window: 40000,
             max_output_tokens: 4096,
         }))
     }
@@ -42,39 +48,34 @@ impl ModelProvider for Extractive {
         }))
     }
     fn complete(&self, r: &ModelRequest) -> Result<String, String> {
-        Ok(r.user_prompt.to_string())
+        let mut context = self.chat_context.borrow_mut();
+        *context = r
+            .history
+            .iter()
+            .map(|message| message.content.as_str())
+            .chain(r.activity_context)
+            .chain(std::iter::once(r.user_prompt))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(r#"{"type":"final","content":"Evidence reviewed"}"#.into())
     }
     fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
         self.calls.set(self.calls.get() + 1);
         self.input
             .set(self.input.get() + r.content.len() + r.system_prompt.len());
-        let q: Value = serde_json::from_str(r.content).unwrap();
-        let mut claims = vec![];
-        let mut refs = vec![];
-        for s in q["sources"].as_array().unwrap() {
-            if let Some(id) = s["itemId"].as_str() {
-                let body = s["message"]["content"].as_str().unwrap_or("");
-                // The stand-in mechanically extracts explicitly tagged notes;
-                // the ground-truth questions are evaluated independently below.
-                for line in body.lines() {
-                    if let Some((_, note)) = line.split_once("Evidence note: ") {
-                        claims.push(json!({"text":note,"evidence":"reported","sources":[id]}));
-                        if !refs.contains(&json!(id)) {
-                            refs.push(json!(id));
-                        }
-                    }
+        let query: Value = serde_json::from_str(r.content).unwrap();
+        let content = match query["operation"].as_str().unwrap() {
+            "compact_records" => compact_records(&query),
+            "select_records" => {
+                let records = query["records"].as_array().unwrap();
+                if records.len() > 1 {
+                    self.joins.set(self.joins.get() + 1);
                 }
-            } else {
-                claims.extend(s["summary"]["intent"].as_array().unwrap().clone());
-                refs.extend(s["summary"]["references"].as_array().unwrap().clone());
+                select_records(&query, records)
             }
+            other => panic!("unexpected operation {other}"),
         }
-        if claims.is_empty() {
-            let id = &q["sources"][0]["itemId"];
-            refs.push(id.clone());
-            claims.push(json!({"text":"Source recorded routine activity","evidence":"reported","sources":[id]}));
-        }
-        let content=json!({"intent":claims,"constraints":[],"decisions":[],"actions":[],"verification":[],"unresolved":[],"remaining":[],"references":refs,"requiredFactIds":q["requiredFactIds"]}).to_string();
+        .to_string();
         self.output.set(self.output.get() + content.len());
         Ok(SummaryResponse {
             content,
@@ -84,8 +85,76 @@ impl ModelProvider for Extractive {
     }
 }
 
+fn compact_records(query: &Value) -> Value {
+    let sources = query["sources"].as_array().unwrap();
+    let mut records = Vec::new();
+    let mut target = query["previousTarget"].as_str().unwrap_or("").to_owned();
+    for source in sources {
+        if source["itemId"].is_string() {
+            let body = source["message"]["content"].as_str().unwrap_or("");
+            if source["message"]["role"] == "user" && !body.is_empty() {
+                target = body.to_owned();
+            }
+            for line in body.lines() {
+                if let Some((_, note)) = line.split_once("Evidence note: ") {
+                    records
+                        .push(json!({"action":"Inspect tagged historical evidence","change":note}));
+                }
+            }
+        } else {
+            let context = &source["summary"]["recordContext"];
+            if let Some(child_target) = context["target"].as_str() {
+                target = child_target.to_owned();
+            }
+            if let Some(child_records) = context["records"].as_array() {
+                records.extend(child_records.iter().map(|record| {
+                    json!({
+                        "action": record["action"],
+                        "change": record["change"],
+                    })
+                }));
+            }
+        }
+    }
+    let last = sources.last().unwrap();
+    let processed = last["itemId"]
+        .as_str()
+        .or_else(|| last["childId"].as_str())
+        .unwrap();
+    if target.is_empty() {
+        target = "Inspect historical evidence".into();
+    }
+    json!({"target":target,"records":records,"processedThrough":processed,"done":true})
+}
+
+fn select_records(query: &Value, records: &[Value]) -> Value {
+    let ids = records
+        .iter()
+        .map(|record| record["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let changes = records
+        .iter()
+        .flat_map(|record| record["change"].as_str().unwrap().lines())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut reply = if records.len() > 1 {
+        json!({"keep":[],"drop":[],"join":[{"ids":ids,"records":[{"action":"Inspect tagged historical evidence","change":changes}]}]})
+    } else {
+        json!({"keep":ids,"drop":[],"join":[]})
+    };
+    if query["rankingRound"] == true {
+        reply["scores"] = json!(ids
+            .into_iter()
+            .map(|id| (id, 100))
+            .collect::<BTreeMap<_, _>>());
+    }
+    reply
+}
+
 #[test]
-fn the_same_trace_preserves_decisions_and_side_effect_evidence_through_two_merge_levels() {
+fn record_compaction_and_join_preserve_evidence_in_the_next_provider_request() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
     let sessions =
@@ -168,48 +237,41 @@ fn the_same_trace_preserves_decisions_and_side_effect_evidence_through_two_merge
     let calls = Rc::new(Cell::new(0));
     let input = Rc::new(Cell::new(0));
     let output = Rc::new(Cell::new(0));
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
+    let joins = Rc::new(Cell::new(0));
+    let chat_context = Rc::new(RefCell::new(String::new()));
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\ncompact_budget_percent=1").unwrap();
     let rt = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(Extractive {
             calls: calls.clone(),
             input: input.clone(),
             output: output.clone(),
+            joins: joins.clone(),
+            chat_context: chat_context.clone(),
         }),
     ))]));
     let svc = ConversationService::new(&rt, &store, 3);
 
-    for _ in 0..4 {
-        svc.compact_depth_cancellable(&id, CompactionDepth::Deep, &mut |_| {}, None)
-            .unwrap();
-    }
+    svc.compact_depth_cancellable(&id, CompactionDepth::Deep, &mut |_| {}, None)
+        .unwrap();
     let view = store.compaction_view(&id).unwrap();
     assert!(
-        view.roots.iter().any(|n| n.level == 2),
-        "levels={:?} warnings={:?} jobs={}",
-        view.roots.iter().map(|n| n.level).collect::<Vec<_>>(),
-        view.warnings,
-        calls.get()
+        view.roots
+            .iter()
+            .any(|node| !node.children.is_empty() && node.summary.record_context.is_some()),
+        "expected published Join"
     );
-    let journal = sessions.stage(Some(&id), None, time).unwrap();
-    let compact = journal
-        .model_history(None)
-        .unwrap()
-        .into_iter()
-        .map(|m| m.content)
-        .collect::<Vec<_>>()
-        .join("\n");
+    assert!(joins.get() > 0);
+    let reply = svc
+        .ask("Which evidence is available?", Some(&id), &mut |_| {})
+        .unwrap();
+    assert_eq!(reply.answer, "Evidence reviewed");
+    let compact = chat_context.borrow();
     let score = |context: &str| QUESTIONS.map(|(_, answer)| context.contains(answer));
     assert_eq!(score(&raw), [true; 6]);
     assert_eq!(score(&masked), [true, false, true, false, true, true]);
     assert_eq!(score(&compact), [true; 6]);
     assert!(compact.len() < raw.len());
-    assert_eq!(calls.get(), 13);
+    assert!(calls.get() > joins.get());
     assert!(input.get() > 0 && output.get() > 0);
-    let source_items = &view.roots[0].source_item_ids;
-    assert!(view.roots[0]
-        .summary
-        .references
-        .iter()
-        .all(|id| source_items.contains(id)));
 }

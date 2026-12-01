@@ -96,9 +96,25 @@ The compact task accepts `depth: normal` (default) or `deep`. The slash task
 selects normal; the saved summary disclosure offers **Compact further** for a
 bounded deep operation. Ordinary Send still sends literal text. Busy chats reject
 manual tasks, and native ownership/workspace resolution precedes provider work.
-The summary disclosure shows validated source event ranges, structured claims,
-input before/after and checkpoint warnings without altering the raw transcript.
+The summary disclosure shows Target and action/change records with native IDs,
+input before/after and checkpoint or soft-budget warnings. Legacy summaries
+retain their source event ranges and structured claims. Inspection does not
+alter the raw transcript.
 `load_compaction` reads the session projection on a worker through `atlas-api.ts`.
 Inspection responses are session/generation scoped; a late background response
 cannot replace another chat's disclosure or drafts. Summary usage remains separate
 from the latest chat-model context reading.
+
+## Compaction settings
+
+Settings → Compaction exposes the full event compaction policy. **Global** edits
+the policy inherited by models without their own policy. **Selected model**
+edits the model and endpoint chosen in Models & providers. Save a new endpoint
+before editing its model policy so Atlas can use the native source identity.
+Resetting the global policy restores the agent defaults. Clearing a model policy
+restores global or agent inheritance. Both actions remain drafts until Save
+changes. Discard restores all saved policies along with the other Settings
+drafts. Automatic compaction is opt-in by default. The bundled policy starts at
+a 90% trigger, a 20% compact context budget, a 10% chunk budget, a packing factor
+of 2, an 80% headroom target, up to two selection rounds, up to four continuations,
+and at most 12 jobs per operation.

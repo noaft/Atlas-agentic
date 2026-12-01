@@ -25,6 +25,9 @@ export function createEventCompactionView(onDeep: () => void) {
       if(unknown)usage.textContent+=` · ${unknown} attempt${unknown===1?"":"s"} with unavailable usage`;
       element.append(usage);
     }
+    if(view?.compactBudgetReached===false) {
+      const warning=document.createElement("p");warning.textContent="Compact budget not reached; retained context fits the model.";element.append(warning);
+    }
     if(!view?.checkpointId)return;
     const details=document.createElement("details");details.open=!!wasOpen;
     const label=document.createElement("summary");label.textContent="Earlier context summarized · View summary";details.append(label);
@@ -34,6 +37,15 @@ export function createEventCompactionView(onDeep: () => void) {
     const headings={intent:"Goal",constraints:"Constraints",decisions:"Decisions",actions:"Actions",verification:"Verification",unresolved:"Unresolved",remaining:"Remaining"} as const;
     for(const node of view.roots) {
       const section=document.createElement("section");
+      if(node.summary.recordContext) {
+        const target=document.createElement("p");target.textContent=`Target: ${node.summary.recordContext.target}`;section.append(target);
+        for(const record of node.summary.recordContext.records) {
+          const entry=document.createElement("article");entry.dataset.compactRecord=record.id;
+          const action=document.createElement("strong");action.textContent=record.action;
+          const change=document.createElement("p");change.textContent=record.change;entry.append(action,change);section.append(entry);
+        }
+        details.append(section);continue;
+      }
       const ranges=document.createElement("p");ranges.textContent=node.sourceRanges.map(r=>`Events ${r.start}–${r.endExclusive-1}`).join(", ");section.append(ranges);
       for(const [key,heading] of Object.entries(headings)) {
         const claims=node.summary[key as keyof typeof headings];if(!claims.length)continue;
