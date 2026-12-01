@@ -327,7 +327,7 @@ fn run_and_capture<O: Read, E: Read>(
             let status = if control.is_some() {
                 if exited_without_reaping(child)? {
                     // Reserve the leader PID until all remaining session group members are killed.
-                    kill_process_group(process_group)?;
+                    kill_exited_process_group(process_group)?;
                     Some(
                         child
                             .wait()
@@ -444,19 +444,58 @@ fn configure_process_group(command: &mut Command) {
     command.process_group(0);
 }
 
-fn kill_process_group(process_group: i32) -> Result<(), String> {
-    // SAFETY: The child was started in its own process group, and kill only receives its PID.
-    let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
-    if result == 0 {
+fn signal_process_group(process_group: i32) -> io::Result<()> {
+    // SAFETY: the child owns this process group; its unreaped leader reserves the ID.
+    if unsafe { libc::kill(-process_group, libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
         Ok(())
     } else {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(format!("failed to kill timed-out exec_command: {error}"))
+        Err(error)
+    }
+}
+
+fn kill_process_group(process_group: i32) -> Result<(), String> {
+    signal_process_group(process_group)
+        .map_err(|error| format!("failed to kill timed-out exec_command: {error}"))
+}
+
+fn kill_exited_process_group(process_group: i32) -> Result<(), String> {
+    match signal_process_group(process_group) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() == Some(libc::EPERM)
+                && exited_group_contains_only_leader(process_group)
+            {
+                // Darwin can reject signaling a group containing only the exited,
+                // unreaped leader. There are no descendants to kill; retain its
+                // reserved PID until the caller collects the original exit status.
+                return Ok(());
+            }
+            Err(format!(
+                "failed to clean up completed exec_command: {error}"
+            ))
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn exited_group_contains_only_leader(process_group: i32) -> bool {
+    // Two slots distinguish a lone zombie leader from any remaining descendant.
+    // A truncated list still has at least two entries and must not suppress EPERM.
+    let mut members = [0 as libc::pid_t; 2];
+    // SAFETY: libproc receives a valid, correctly sized writable PID buffer.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            process_group,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as libc::c_int,
+        )
+    };
+    count == 1 && members[0] == process_group
 }
 
 fn terminate_child(child: &mut std::process::Child, process_group: i32) -> Result<(), String> {

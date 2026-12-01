@@ -45,4 +45,5 @@ fn rejects_a_non_unicode_automatic_workspace() {
     let error = provision_automatic_workspace(Some(&home)).unwrap_err();
 
     assert_eq!(error, "workspace path must contain valid Unicode");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
 }

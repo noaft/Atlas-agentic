@@ -52,7 +52,9 @@ or automatically resend it. A saved interrupted reply remains in subsequent UI
 history rather than being filtered as an unsent message.
 
 New chats choose their draft folder, then Settings default, then the home Atlas
-folder. Saved continuations use session-owned workspace and permission metadata,
+folder. Atlas checks that the automatic workspace path is valid Unicode before
+creating directories, then validates and canonicalizes the created workspace.
+Saved continuations use session-owned workspace and permission metadata,
 ignoring conflicting frontend paths. CLI starts in its current directory.
 Independent chats may run concurrently; one request owns each saved chat. Keep
 stable frontend session identities, drafts, focus, scroll, approvals and callback

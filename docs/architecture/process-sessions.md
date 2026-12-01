@@ -204,8 +204,12 @@ cwd or grant new approvals to existing resources; later operations use current p
 Shutdown cleanup runs on workers with deadlines, never joining on the Tauri event
 thread. Unix signals groups before reaping leaders and uses WNOWAIT against PID
 reuse. Windows creates suspended processes inside kill-on-close Job Objects before
-resuming them. Cleanup cannot be guaranteed for every crash/SIGKILL/power loss or
-commands deliberately escaping containment. No frontend shell/filesystem/process
+resuming them. On macOS, signaling a group whose sole member is its exited,
+unreaped leader may return `EPERM`. After confirming leader exit, Atlas uses
+libproc to verify that no other group member remains before collecting the
+original exit status. Live groups, failed membership inspection, Stop and timeout
+cleanup retain their ordinary error handling. Cleanup cannot be guaranteed for
+every crash/SIGKILL/power loss or commands deliberately escaping containment. No frontend shell/filesystem/process
 permissions are added.
 
 Process handles are never persisted, sessions are never restored, and commands

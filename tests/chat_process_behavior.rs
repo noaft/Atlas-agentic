@@ -129,7 +129,7 @@ fn scoped_synchronous_commands_are_visible_and_count_toward_manager_limits() {
     assert_eq!(chat.list().unwrap().len(), 1);
     let result = worker.join().unwrap();
     assert_eq!(result["stdout"], "sync");
-    assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["exit_code"], 0, "{result}");
 }
 
 #[test]

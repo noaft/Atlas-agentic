@@ -58,7 +58,7 @@ fn quick_commands_complete_and_slow_commands_yield_with_incremental_output() {
         json!({"command":"printf quick","yield_time_ms":1000}),
     )
     .unwrap();
-    assert_eq!(fast["exit_code"], 0);
+    assert_eq!(fast["exit_code"], 0, "{fast}");
     assert_eq!(fast["stdout"], "quick");
     assert_eq!(fast["running"], false);
     let first = run(
@@ -412,4 +412,23 @@ fn configured_cli_sessions_keep_request_local_background_rejection() {
         json!({"session_id":first["session_id"]}),
     )
     .unwrap();
+}
+
+#[test]
+fn completed_sessions_preserve_nonzero_and_signal_outcomes_without_cleanup_errors() {
+    let root = tempfile::tempdir().unwrap();
+    let tools = tools(root.path());
+    for (command, expected_code) in [("printf failed; exit 7", Some(7)), ("kill -TERM $$", None)] {
+        let result = run(
+            &tools,
+            "exec_command",
+            json!({"command":command,"yield_time_ms":1000}),
+        )
+        .unwrap();
+        assert_eq!(result["running"], false, "{result}");
+        assert_eq!(result["exit_code"], json!(expected_code), "{result}");
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(result["timed_out"], false, "{result}");
+        assert_eq!(result["stopped"], false, "{result}");
+    }
 }
