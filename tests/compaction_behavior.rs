@@ -311,7 +311,7 @@ fn independent_input_limit_alone_rejects_oversized_chat_before_inference() {
     assert!(store.list().unwrap().is_empty());
 }
 #[test]
-fn deep_keeps_record_blocks_separate_while_compact_budget_has_room() {
+fn deep_batches_completed_turns_while_the_source_budget_has_room() {
     use atlas_agentic::sessions::compaction::CompactionDepth;
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
@@ -326,7 +326,7 @@ fn deep_keeps_record_blocks_separate_while_compact_budget_has_room() {
         .compact_depth_cancellable(&saved.id, CompactionDepth::Deep, &mut |_| {}, None)
         .unwrap();
     let view = store.compaction_view(&saved.id).unwrap();
-    assert_eq!(view.roots.len(), 3);
+    assert_eq!(view.roots.len(), 1);
     assert!(view
         .roots
         .iter()
@@ -423,7 +423,9 @@ fn staged_successful_compaction_and_exhausted_chat_retries_leave_saved_bytes_unc
             .unwrap_err();
         assert!(err.contains("transport failed"));
         assert_eq!(chat.get(), 6);
-        assert_eq!(calls.get(), if valid { 1 } else { 6 });
+        // The oversized old input occupies one source batch; its answer is
+        // processed in the next batch rather than skipped after reaching target.
+        assert_eq!(calls.get(), if valid { 2 } else { 6 });
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 }

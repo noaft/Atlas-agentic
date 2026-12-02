@@ -187,7 +187,6 @@ fn job<'a>(
     src: &'a [Item],
     roots: &'a [Node],
     active: Option<&str>,
-    max_bytes: usize,
     skipped: &HashSet<String>,
 ) -> Option<(&'a [Item], Vec<&'a Node>)> {
     let indices: std::collections::HashMap<_, _> =
@@ -238,8 +237,6 @@ fn job<'a>(
                     "context_evidence" | "tool_call" | "tool_result"
                 ))
     };
-    let mut best = None;
-    let mut largest = 0;
     let mut start = 0;
     while start < src.len() {
         let i = &src[start];
@@ -248,32 +245,24 @@ fn job<'a>(
             continue;
         }
         let mut end = start;
-        let mut bytes = 0;
         while let Some(j) = src.get(end) {
-            if !eligible(j) || i.turn != j.turn || i.owner != j.owner {
+            if !eligible(j)
+                || i.owner != j.owner
+                || (Some(i.turn.as_str()) == active) != (Some(j.turn.as_str()) == active)
+            {
                 break;
             }
-            let size = j.message.content.len();
-            if end > start && bytes + size > max_bytes && j.work != src[end - 1].work {
-                break;
-            }
-            bytes += size;
             end += 1;
         }
         let span = &src[start..end];
-        // Similar-sized spans retain chronology so successive triples stay adjacent.
-        let rank = bytes.checked_ilog2().map_or(0, |n| n + 1);
-        if best.is_none()
-            && rank > largest
-            && (Some(i.turn.as_str()) != active
-                || span.iter().any(|i| i.kind == "context_evidence"))
-        {
-            best = Some((span, vec![]));
-            largest = rank;
+        // Gather consecutive eligible history across turn boundaries. The record
+        // generator packs this span using the provider's actual token estimate.
+        if Some(i.turn.as_str()) != active || span.iter().any(|i| i.kind == "context_evidence") {
+            return Some((span, vec![]));
         }
         start = end;
     }
-    best
+    None
 }
 
 // Group only adjacent record coverage, never crossing raw input, pins or steering.
@@ -466,7 +455,7 @@ pub(crate) fn operate(
         &authority,
     )?;
     initial.message = base.view.warnings.join("; ");
-    let Some(((budget, hard), count)) = input_limit.zip(hard_limit).zip(initial.tokens) else {
+    let Some((hard, count)) = hard_limit.zip(initial.tokens) else {
         if !base.view.warnings.is_empty() {
             return Err("Invalid checkpoint: cannot verify fallback context budget".into());
         }
@@ -543,7 +532,7 @@ pub(crate) fn operate(
         }
         return Ok(initial);
     }
-    if job(src, &base.view.roots, op.turn, usize::MAX, &HashSet::new()).is_none()
+    if job(src, &base.view.roots, op.turn, &HashSet::new()).is_none()
         && (!compact_pressure
             || record_job(src, &base.view.roots, &HashSet::new(), op.turn).is_none())
     {
@@ -607,6 +596,7 @@ pub(crate) fn operate(
                 stop: &stop,
                 max,
                 input_budget: summary_input,
+                failed_after_prefix: false,
             };
             let compact_tokens = if compact_payload.as_array().is_some_and(|a| a.is_empty()) {
                 0
@@ -651,15 +641,9 @@ pub(crate) fn operate(
                 None
             };
             let selecting = cleanup.is_some();
-            let Some((span, children)) = cleanup.or_else(|| {
-                job(
-                    src,
-                    &current.view.roots,
-                    op.turn,
-                    budget as usize / 2,
-                    &skipped,
-                )
-            }) else {
+            let Some((span, children)) =
+                cleanup.or_else(|| job(src, &current.view.roots, op.turn, &skipped))
+            else {
                 break;
             };
             (op.progress)(CompactionProgress {
@@ -698,6 +682,7 @@ pub(crate) fn operate(
                 stop: &stop,
                 max,
                 input_budget: summary_input,
+                failed_after_prefix: false,
             };
             let generated = if selecting {
                 let result = calls.select(
@@ -718,6 +703,7 @@ pub(crate) fn operate(
                     previous_target,
                 )
             };
+            let failed_after_prefix = calls.failed_after_prefix;
             let node = match generated {
                 Ok(node) => node,
                 Err(_) if !cp.new_nodes.is_empty() && !(op.interrupted)() => break,
@@ -761,6 +747,9 @@ pub(crate) fn operate(
                 } else {
                     skipped.extend(node.source_item_ids);
                 }
+                if failed_after_prefix {
+                    break;
+                }
                 continue;
             }
             current = trial;
@@ -771,6 +760,9 @@ pub(crate) fn operate(
             cp.new_nodes.push(node);
             cp.root_node_ids = current.view.roots.iter().map(|n| n.id.clone()).collect();
             after = next;
+            if failed_after_prefix {
+                break;
+            }
             if after <= target
                 && op.depth == CompactionDepth::Normal
                 && current
@@ -989,6 +981,134 @@ mod tests {
         sessions::SessionStore,
     };
     use std::cell::Cell;
+    struct BatchProbe(
+        std::rc::Rc<std::cell::RefCell<Vec<Value>>>,
+        Option<usize>,
+        u64,
+    );
+    impl ModelProvider for BatchProbe {
+        fn complete(&self, _: &ModelRequest) -> Result<String, String> {
+            panic!("compaction must not run chat")
+        }
+        fn model_limits(&self) -> Result<Option<ModelLimits>, String> {
+            Ok(Some(ModelLimits {
+                context_window: self.2,
+                max_output_tokens: 4096,
+            }))
+        }
+        fn estimate_request(&self, r: &ModelRequest) -> Result<Option<TokenEstimate>, String> {
+            Ok(Some(TokenEstimate {
+                tokens: (r.system_prompt.len()
+                    + r.user_prompt.len()
+                    + r.history.iter().map(|m| m.content.len()).sum::<usize>())
+                    as u64,
+                estimated: true,
+            }))
+        }
+        fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
+            let payload: Value = serde_json::from_str(r.content).unwrap();
+            let through = payload["sources"].as_array().unwrap().last().unwrap()["itemId"].clone();
+            self.0.borrow_mut().push(payload);
+            if self.1 == Some(self.0.borrow().len() - 1) {
+                return Err("later batch failed".into());
+            }
+            Ok(SummaryResponse {
+                content: json!({"target":"batch goal","records":[{"action":"review history","change":"retained completed work"}],"processedThrough":through,"done":true}).to_string(),
+                finish_reason: "stop".into(),
+                usage: None,
+            })
+        }
+    }
+    #[test]
+    fn completed_turns_share_one_generation_batch_when_they_fit() {
+        check_completed_turn_batches(1_000_000, None);
+    }
+    #[test]
+    fn later_batch_failure_stages_prefix_without_repeating_failed_sources() {
+        check_completed_turn_batches(100_000, Some(1));
+    }
+    fn check_completed_turn_batches(context: u64, fail_after: Option<usize>) {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions =
+            SessionStore::new(dir.path(), ObservabilityConfig::load().unwrap().session).unwrap();
+        let journal = sessions
+            .open(None, None, chrono::Utc::now().fixed_offset())
+            .unwrap();
+        for index in 0..50 {
+            let turn = journal.start_turn(&format!("request {index}")).unwrap();
+            journal
+                .record(
+                    &turn,
+                    "assistant",
+                    json!({"content":format!("completed work {index}").repeat(20),"status":"succeeded"}),
+                )
+                .unwrap();
+            journal.finish_turn(&turn, "succeeded").unwrap();
+        }
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let def = LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
+        let agent = LocalAgent::new(def, Box::new(BatchProbe(seen.clone(), fail_after, context)));
+        let policy = EventCompactionPolicy {
+            recent_exchanges: 0,
+            ..Default::default()
+        };
+        let selection = operate(
+            &mut Operation {
+                journal: &journal,
+                agent: &agent,
+                request: ContextPreparationRequest {
+                    input: "",
+                    tools: &[],
+                    images: &[],
+                    latest_usage: None,
+                },
+                turn: None,
+                native_envelope: false,
+                depth: CompactionDepth::Deep,
+                policy: &policy,
+                retry: &Default::default(),
+                interrupted: &|| false,
+                progress: &mut |_| {},
+            },
+            &mut Default::default(),
+        );
+        assert_eq!(
+            seen.borrow().len(),
+            if fail_after.is_some() { 2 } else { 1 },
+            "small completed turns should fill one batch"
+        );
+        let selection = selection.unwrap();
+        let events = journal.snapshot_events().unwrap();
+        let src = items(&events, None, &policy).unwrap();
+        let frontier = Frontier::load(&events, &src);
+        assert!(frontier.view.warnings.is_empty());
+        assert_eq!(frontier.view.roots.len(), 1);
+        let covered = &frontier.view.roots[0].source_item_ids;
+        if fail_after.is_some() {
+            assert!(covered.len() < src.len());
+            assert!(selection
+                .history
+                .iter()
+                .any(|m| m.content.contains("completed work 49")));
+        } else {
+            assert_eq!(covered.len(), src.len());
+        }
+        assert_eq!(
+            *covered,
+            src[..covered.len()]
+                .iter()
+                .map(|i| i.id.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            seen.borrow()[0]["sources"].as_array().unwrap().len(),
+            covered.len()
+        );
+        assert!(selection
+            .history
+            .iter()
+            .any(|m| m.content.contains("batch goal")));
+    }
     struct Appending {
         journal: SessionJournal,
         turn: String,
@@ -1128,6 +1248,69 @@ mod tests {
         }
     }
     #[test]
+    fn raw_batches_preserve_pin_coverage_skip_owner_and_active_boundaries() {
+        use crate::conversations::MessageRole;
+        let time = chrono::Utc::now();
+        let original = (1..=3)
+            .map(|sequence| {
+                let event = crate::sessions::SessionEvent {
+                    session_id: Default::default(),
+                    turn_id: format!("turn-{sequence}"),
+                    sequence,
+                    timestamp: time,
+                    kind: "context_evidence".into(),
+                    version: 1,
+                    truncated: false,
+                    data: json!({"agentRunId":"parent"}),
+                };
+                Item::new(
+                    &event,
+                    "/output",
+                    ConversationMessage {
+                        role: MessageRole::Assistant,
+                        created_at: time,
+                        content: "completed work".into(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        for boundary in ["pin", "coverage", "skip", "owner", "active"] {
+            let mut src = original.clone();
+            let mut roots = vec![];
+            let mut skipped = HashSet::new();
+            let mut active = None;
+            match boundary {
+                "pin" => src[1].pinned = true,
+                "coverage" => roots.push(
+                    Node::new(
+                        &src[1..2],
+                        &[],
+                        super::super::checkpoint::StructuredSummary::from_records(
+                            super::super::RecordContext {
+                                target: "goal".into(),
+                                records: vec![super::super::Record::new(
+                                    "read".into(),
+                                    "completed work".into(),
+                                )],
+                            },
+                            &src[1..2],
+                        ),
+                    )
+                    .unwrap(),
+                ),
+                "skip" => {
+                    skipped.insert(src[1].id.clone());
+                }
+                "owner" => src[1].owner = "child".into(),
+                "active" => active = Some("turn-2"),
+                _ => unreachable!(),
+            }
+            let (span, _) = job(&src, &roots, active, &skipped).unwrap();
+            assert_eq!(span.len(), 1, "must stop before {boundary}");
+            assert_eq!(span[0].id, src[0].id);
+        }
+    }
+    #[test]
     fn leaf_and_cleanup_jobs_do_not_mix_parent_and_child_owners() {
         use crate::conversations::{ConversationMessage, MessageRole};
         let time = chrono::Utc::now();
@@ -1154,13 +1337,7 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            job(&items, &[], None, usize::MAX, &HashSet::new())
-                .unwrap()
-                .0
-                .len(),
-            1
-        );
+        assert_eq!(job(&items, &[], None, &HashSet::new()).unwrap().0.len(), 1);
         let nodes = items
             .iter()
             .map(|i| {

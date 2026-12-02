@@ -62,12 +62,22 @@ Compaction uses the effective model with an isolated prompt and no tools.
 The compact context contains a Target and records. The Target tracks the goal
 and current constraints. Each record describes an action and what changed.
 Atlas assigns record IDs and derives source coverage and native facts from the
-session. The provider counts proposed source chunks against a soft chunk
+session. Consecutive eligible historical events are gathered across completed
+turn boundaries and packed into batches; a turn boundary alone does not start
+a new model call. Batches stop at pins, existing coverage, skipped sources,
+owner changes and the boundary between historical and active-turn evidence.
+The provider counts proposed source chunks against a soft chunk
 budget and the hard model input limit. The generator returns a complete JSON
 batch with `processedThrough` and `done`. A continuation must advance the source
 cursor. Truncated output retries a smaller input within the same bounded job
 budget; malformed JSON is never applied. Completed original-item prefixes can
 be checkpointed when jobs run out; unfinished fragments remain raw.
+Sources that do not fit one batch continue in the next batch. Exhausting the
+operation's job limit covers only completed original-item prefixes; remaining
+sources stay raw and eligible for a later explicitly requested operation.
+A later batch failure can retain a validated, reducing completed prefix when
+the full request still fits. That operation stops without retrying the failed
+remaining span; cancellation discards the candidate as before.
 Each operation bounds continuations, summary jobs, retries and elapsed
 time. Only validated coverage can replace raw input.
 

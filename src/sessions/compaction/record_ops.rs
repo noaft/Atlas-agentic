@@ -18,6 +18,7 @@ pub(super) struct Calls<'a, 'b> {
     pub stop: &'a dyn Fn() -> bool,
     pub max: u64,
     pub input_budget: u64,
+    pub failed_after_prefix: bool,
 }
 impl Calls<'_, '_> {
     pub fn count(&self, prompt: &str, payload: &Value) -> Result<u64, String> {
@@ -98,6 +99,27 @@ impl Calls<'_, '_> {
         chunk: u64,
         previous_target: &str,
     ) -> Result<Node, String> {
+        let mut completed = None;
+        match self.summarize_inner(src, children, chunk, previous_target, &mut completed) {
+            Err(error) if !(self.stop)() => {
+                if let Some((length, context)) = completed {
+                    self.failed_after_prefix = true;
+                    prefix_node(src, children, length, context)
+                } else {
+                    Err(error)
+                }
+            }
+            result => result,
+        }
+    }
+    fn summarize_inner(
+        &mut self,
+        src: &[Item],
+        children: &[&Node],
+        chunk: u64,
+        previous_target: &str,
+        completed: &mut Option<(usize, RecordContext)>,
+    ) -> Result<Node, String> {
         let mut sources: Vec<Value> = if children.is_empty() {
             src.iter().map(|i|json!({"itemId":i.id,"message":i.message,"fact":i.fact,"observationProvenance":i.provenance})).collect()
         } else {
@@ -118,12 +140,11 @@ impl Calls<'_, '_> {
         let mut continuations = 0;
         let mut next_limit = usize::MAX;
         let mut output_retries = 0;
-        let mut completed: Option<(usize, RecordContext)> = None;
         while cursor < sources.len() {
             if *self.used >= self.op.policy.max_summary_jobs
                 || continuations > self.op.policy.max_continuations
             {
-                if let Some((length, context)) = completed {
+                if let Some((length, context)) = completed.take() {
                     return prefix_node(src, children, length, context);
                 }
                 return Err(
@@ -221,7 +242,7 @@ impl Calls<'_, '_> {
                     .last()
                     .is_some_and(|last| matches(last, &units[count - 1].0))
             {
-                completed = Some((
+                *completed = Some((
                     units[..count].iter().map(|(_, length)| *length).sum(),
                     RecordContext {
                         target: target.clone(),
@@ -433,7 +454,7 @@ mod tests {
         sessions::{SessionEvent, SessionStore},
     };
     use std::{cell::RefCell, rc::Rc};
-    struct Probe(Rc<RefCell<Vec<Value>>>);
+    struct Probe(Rc<RefCell<Vec<Value>>>, Option<usize>);
     impl ModelProvider for Probe {
         fn complete(&self, _: &ModelRequest) -> Result<String, String> {
             panic!("not chat")
@@ -447,12 +468,18 @@ mod tests {
         fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
             let p: Value = serde_json::from_str(r.content).unwrap();
             self.0.borrow_mut().push(p.clone());
+            if self.1 == Some(self.0.borrow().len() - 1) {
+                return Err("later batch failed".into());
+            }
             let last = p["sources"].as_array().unwrap().last().unwrap();
             Ok(SummaryResponse{content:json!({"target":"work","records":[{"action":"inspect","change":"read file"}],"processedThrough":last["itemId"],"done":true}).to_string(),finish_reason:"stop".into(),usage:None})
         }
     }
-    #[test]
-    fn each_chunk_receives_only_its_own_native_facts() {
+    fn generate_chunks(
+        chunk: u64,
+        max_jobs: usize,
+        fail_after: Option<usize>,
+    ) -> (Vec<Value>, Vec<Item>, Node) {
         let dir = tempfile::tempdir().unwrap();
         let store =
             SessionStore::new(dir.path(), ObservabilityConfig::load().unwrap().session).unwrap();
@@ -464,7 +491,7 @@ mod tests {
             .map(|sequence| {
                 let e = SessionEvent {
                     session_id: journal.id(),
-                    turn_id: "work".into(),
+                    turn_id: format!("work-{sequence}"),
                     sequence,
                     timestamp: time,
                     kind: "tool_result".into(),
@@ -485,8 +512,11 @@ mod tests {
             .collect::<Vec<_>>();
         let seen = Rc::new(RefCell::new(vec![]));
         let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'").unwrap();
-        let agent = LocalAgent::new(def, Box::new(Probe(seen.clone())));
-        let policy = super::super::EventCompactionPolicy::default();
+        let agent = LocalAgent::new(def, Box::new(Probe(seen.clone(), fail_after)));
+        let policy = super::super::EventCompactionPolicy {
+            max_summary_jobs: max_jobs,
+            ..Default::default()
+        };
         let retry = Default::default();
         let op = Operation {
             journal: &journal,
@@ -514,11 +544,46 @@ mod tests {
             stop: &|| false,
             max: 200,
             input_budget: 5000,
+            failed_after_prefix: false,
         };
-        calls.summarize(&src, &[], 50, "").unwrap();
-        let seen = seen.borrow();
+        let node = calls.summarize(&src, &[], chunk, "").unwrap();
+        let payloads = seen.borrow().clone();
+        (payloads, src, node)
+    }
+    #[test]
+    fn each_chunk_receives_only_its_own_native_facts() {
+        let (seen, src, node) = generate_chunks(50, 12, None);
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0]["requiredFactIds"], json!([src[0].fact]));
         assert_eq!(seen[1]["requiredFactIds"], json!([src[1].fact]));
+        assert_eq!(
+            node.source_item_ids,
+            src.iter().map(|i| i.id.clone()).collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn different_turns_pack_together_when_the_token_budget_allows() {
+        let (seen, src, node) = generate_chunks(5000, 12, None);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0]["sources"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            seen[0]["requiredFactIds"],
+            json!([src[0].fact, src[1].fact])
+        );
+        assert_eq!(node.source_item_ids.len(), 2);
+    }
+    #[test]
+    fn later_batch_failure_retains_the_completed_original_prefix() {
+        let (seen, src, node) = generate_chunks(50, 12, Some(1));
+        assert_eq!(seen.len(), 2);
+        assert_eq!(node.source_item_ids, vec![src[0].id.clone()]);
+        assert!(!node.source_item_ids.contains(&src[1].id));
+    }
+    #[test]
+    fn job_limit_leaves_unprocessed_sources_outside_completed_coverage() {
+        let (seen, src, node) = generate_chunks(50, 1, None);
+        assert_eq!(seen.len(), 1);
+        assert_eq!(node.source_item_ids, vec![src[0].id.clone()]);
+        assert!(!node.source_item_ids.contains(&src[1].id));
     }
 }
