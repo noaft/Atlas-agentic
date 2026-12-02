@@ -63,6 +63,12 @@ identity and surface a persistence warning. Blocking work runs on workers; do no
 broaden frontend OS permissions. See [session storage](sessions.md) and
 [live input](live-chat-input.md) for staging, cancellation and queue contracts.
 
+Compaction drafts stay in shared native conversation-owned RAM and are not
+sent through frontend state or persisted as chat messages. Stop discards the
+owning conversation's draft only after native request/scope validation. Saved
+conversation deletion clears its draft; restarting the app loses all pending
+drafts. No additional frontend permissions or autonomous model calls are added.
+
 ## Native text input
 
 Keep the chat textarea stationary and browser-owned for native Vietnamese/IME

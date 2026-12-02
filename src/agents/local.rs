@@ -42,6 +42,9 @@ impl LocalAgent {
 }
 
 impl Agent for LocalAgent {
+    fn model_source(&self) -> Option<crate::settings::ModelSource> {
+        self.model.model_source()
+    }
     fn is_retryable_error(&self, error: &str) -> bool {
         self.model.is_retryable_error(error)
     }

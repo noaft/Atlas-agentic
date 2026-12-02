@@ -116,15 +116,10 @@ fn compact_records(query: &Value) -> Value {
             }
         }
     }
-    let last = sources.last().unwrap();
-    let processed = last["itemId"]
-        .as_str()
-        .or_else(|| last["childId"].as_str())
-        .unwrap();
     if target.is_empty() {
         target = "Inspect historical evidence".into();
     }
-    json!({"target":target,"records":records,"processedThrough":processed,"done":true})
+    json!({"target":target,"records":records,"signal":"done"})
 }
 
 fn select_records(query: &Value, records: &[Value]) -> Value {

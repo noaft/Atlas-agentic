@@ -18,6 +18,7 @@ pub struct SessionStore {
     pub(super) root: PathBuf,
     pub(super) config: SessionConfig,
     pub(super) publisher: Arc<Publish>,
+    pub(super) compaction_drafts: super::compaction::DraftCache,
 }
 impl SessionStore {
     pub fn new(root: &Path, config: SessionConfig) -> Result<Self, String> {
@@ -26,7 +27,13 @@ impl SessionStore {
             root: root.to_owned(),
             config,
             publisher: Arc::new(|from, to| fs::rename(from, to)),
+            compaction_drafts: Default::default(),
         })
+    }
+
+    pub(crate) fn with_compaction_drafts(mut self, drafts: super::compaction::DraftCache) -> Self {
+        self.compaction_drafts = drafts;
+        self
     }
 
     pub(crate) fn with_publisher(mut self, publisher: Arc<Publish>) -> Self {

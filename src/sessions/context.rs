@@ -122,6 +122,7 @@ impl RuntimeContext for SessionContext<'_> {
             .cancelled
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
         {
+            self.journal.compaction_drafts().clear(&self.journal.id())?;
             Err("Request cancelled".into())
         } else {
             Ok(())

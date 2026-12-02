@@ -49,6 +49,7 @@ impl Default for ConversationIndex {
 pub struct ConversationStore {
     root: PathBuf,
     publisher: Arc<SessionPublisher>,
+    compaction_drafts: crate::sessions::compaction::DraftCache,
 }
 
 impl fmt::Debug for ConversationStore {
@@ -61,6 +62,11 @@ impl fmt::Debug for ConversationStore {
 }
 
 impl ConversationStore {
+    /// Discard only passive, incomplete compaction state; raw history is unchanged.
+    pub fn discard_compaction_draft(&self, id: &ConversationId) -> Result<(), String> {
+        self.compaction_drafts.clear(id)
+    }
+
     /// Native data root shared by conversation history and private execution artifacts.
     pub fn data_root(&self) -> &Path {
         &self.root
@@ -91,6 +97,7 @@ impl ConversationStore {
         Self {
             root,
             publisher: Arc::new(index_publisher),
+            compaction_drafts: Default::default(),
         }
     }
 
@@ -174,7 +181,10 @@ impl ConversationStore {
         draft: Option<&str>,
         first: chrono::DateTime<chrono::FixedOffset>,
     ) -> Result<SessionJournal, String> {
-        let sessions = sessions.clone().with_publisher(self.publisher.clone());
+        let sessions = sessions
+            .clone()
+            .with_publisher(self.publisher.clone())
+            .with_compaction_drafts(self.compaction_drafts.clone());
         let journal = sessions.stage(id, draft, first)?;
         if journal.metadata()?.conversation.is_none() {
             if let Some(saved) = self.load_legacy(&journal.id())? {
@@ -471,6 +481,7 @@ impl ConversationStore {
 
     pub fn delete(&self, id: &ConversationId) -> Result<PathBuf, String> {
         let _lease = self.acquire_execution(id)?;
+        self.compaction_drafts.clear(id)?;
         self.with_exclusive_lock(|| {
             let sessions = self.sessions()?;
             if sessions.conversation(id)?.is_none() {

@@ -28,6 +28,9 @@ pub struct SessionJournal {
     _leases: Arc<(File, Option<File>)>,
 }
 impl SessionJournal {
+    pub(crate) fn compaction_drafts(&self) -> &super::compaction::DraftCache {
+        &self.store.compaction_drafts
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stage(
         store: super::SessionStore,

@@ -39,7 +39,7 @@ Read only the areas relevant to the change; cross-cutting work may need several.
 | Skill discovery, creation, imports, Settings | [Skill contracts](docs/architecture/skills.md) |
 | Child agents, grants, reports, slash dispatch | [Delegated agents](docs/architecture/delegated-agents.md) |
 | Providers, profiles, discovery, limits, usage | [Model provider contracts](docs/architecture/model-providers.md) |
-| History, memory, compaction, progress, repair | [Conversation contracts](docs/architecture/conversations.md) |
+| History, memory, compaction, progress, repair | [Conversation contracts](docs/architecture/conversations.md), [Record generation](docs/architecture/record-generation.md) |
 | Session journals, event cursors, debug logs, observability policy | [Session and log contracts](docs/architecture/sessions.md) |
 | Desktop state, task dispatch, workspace, IME | [Desktop contracts](docs/architecture/desktop-state.md) |
 | Queuing, steering, interruptible inference, Stop | [Live chat input](docs/architecture/live-chat-input.md) |

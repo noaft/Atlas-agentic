@@ -77,18 +77,12 @@ impl ModelProvider for FlakyCount {
             _ => 3000,
         })
     }
-    fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
+    fn summarize(&self, _: &SummaryRequest) -> Result<SummaryResponse, String> {
         self.1.summaries.set(self.1.summaries.get() + 1);
         if self.0 == Scenario::Fallback {
             return Err("summary failed".into());
         }
-        let payload: Value = serde_json::from_str(r.content).unwrap();
-        let last = payload["sources"].as_array().unwrap().last().unwrap();
-        let id = last["itemId"]
-            .as_str()
-            .or_else(|| last["childId"].as_str())
-            .unwrap();
-        let content=json!({"target":"verified reduced history","records":[{"action":"Retain context","change":"verified reduced history"}],"processedThrough":id,"done":true}).to_string();
+        let content=json!({"target":"verified reduced history","records":[{"action":"Retain context","change":"verified reduced history"}],"signal":"done"}).to_string();
         Ok(SummaryResponse {
             content,
             finish_reason: "stop".into(),

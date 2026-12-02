@@ -85,3 +85,31 @@ fn native_profiles_can_use_descriptor_endpoint_defaults() {
         "https://api.openai.com/v1"
     );
 }
+
+#[test]
+fn production_providers_expose_non_secret_compaction_source_identity() {
+    for provider in [
+        "deepseek",
+        "openai",
+        "anthropic",
+        "gemini",
+        "openai-compatible",
+    ] {
+        let mut value = serde_json::to_value(AtlasSettings::default()).unwrap();
+        value["selectedProvider"] = json!(provider);
+        value["providers"] = json!({provider:{"apiKey":"fixture-secret","baseUrl":"https://fixture.invalid/v1","model":"fixture-model"}});
+        if provider == "deepseek" {
+            value["deepseek"] = json!({"apiKey":"fixture-secret","baseUrl":"https://fixture.invalid/v1","model":"fixture-model"});
+        }
+        let settings: AtlasSettings = serde_json::from_value(value).unwrap();
+        let effective = settings.resolve_with(|_| None).unwrap();
+        let def=atlas_agentic::agents::LocalAgentDefinition::from_toml(&format!("name='fake'\ndisplay_name='Fake'\nmodel_provider='{provider}'\nmodel='fixture-model'\nsystem_prompt='sys'\nconversation_title_prompt='title'")).unwrap();
+        let model = atlas_agentic::models::provider_from_definition_with_settings(&def, &effective)
+            .unwrap();
+        assert_eq!(model.model_source(), effective.source, "{provider}");
+        assert!(model.model_source().is_some());
+        assert!(!serde_json::to_string(&model.model_source())
+            .unwrap()
+            .contains("fixture-secret"));
+    }
+}

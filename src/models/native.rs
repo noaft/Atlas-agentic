@@ -181,6 +181,9 @@ impl NativeProvider {
     }
 }
 impl ModelProvider for NativeProvider {
+    fn model_source(&self) -> Option<crate::settings::ModelSource> {
+        self.config.source.clone()
+    }
     fn is_retryable_error(&self, error: &str) -> bool {
         super::retry::is_transient(error)
     }

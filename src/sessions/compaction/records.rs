@@ -34,7 +34,7 @@ impl RecordContext {
             && self.records.iter().all(|r| r.valid() && ids.insert(&r.id))
     }
 }
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecordDraft {
     action: String,
@@ -44,42 +44,48 @@ impl RecordDraft {
     fn valid(&self) -> bool {
         !self.action.trim().is_empty() && !self.change.trim().is_empty()
     }
-    fn into_record(self) -> Record {
+    pub(super) fn into_record(self) -> Record {
         Record::new(self.action, self.change)
     }
 }
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum GenerationSignal {
+    Continue,
+    Done,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RecordBatch {
-    pub target: String,
+    target: String,
     records: Vec<RecordDraft>,
-    pub processed_through: String,
-    pub done: bool,
+    signal: GenerationSignal,
 }
 impl RecordBatch {
-    pub fn consumed(&self, ids: &[String]) -> Result<usize, String> {
-        let consumed = ids
+    pub fn append(
+        self,
+        target: &mut String,
+        accepted: &mut Vec<RecordDraft>,
+    ) -> Result<bool, String> {
+        if self.target.trim().is_empty() || self.records.iter().any(|r| !r.valid()) {
+            return Err("Invalid compact target or record".into());
+        }
+        let mut seen: HashSet<_> = accepted
             .iter()
-            .position(|id| id == &self.processed_through)
-            .map(|i| i + 1)
-            .ok_or("Compact continuation cursor did not progress")?;
-        if self.target.trim().is_empty()
-            || self.records.iter().any(|r| !r.valid())
-            || self.done != (consumed == ids.len())
-        {
-            return Err("Invalid compact batch, records or done cursor".into());
+            .map(|r| (r.action.trim().to_owned(), r.change.trim().to_owned()))
+            .collect();
+        let new = self
+            .records
+            .into_iter()
+            .filter(|r| seen.insert((r.action.trim().to_owned(), r.change.trim().to_owned())))
+            .collect::<Vec<_>>();
+        let done = matches!(self.signal, GenerationSignal::Done);
+        if !done && new.is_empty() {
+            return Err("Compact continuation made no progress".into());
         }
-        Ok(consumed)
-    }
-    pub fn into_context(self) -> RecordContext {
-        RecordContext {
-            target: self.target,
-            records: self
-                .records
-                .into_iter()
-                .map(RecordDraft::into_record)
-                .collect(),
-        }
+        *target = self.target;
+        accepted.extend(new);
+        Ok(done)
     }
 }
 #[derive(Debug, Deserialize)]

@@ -79,6 +79,10 @@ pub struct SummaryResponse {
     pub finish_reason: String,
 }
 pub trait ModelProvider {
+    /// Non-secret provider/endpoint identity for safe compaction draft reuse.
+    fn model_source(&self) -> Option<crate::settings::ModelSource> {
+        None
+    }
     /// Adapter-classified transient transport, rate-limit or server failure.
     fn is_retryable_error(&self, _error: &str) -> bool {
         false

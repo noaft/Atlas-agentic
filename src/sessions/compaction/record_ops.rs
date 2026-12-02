@@ -2,7 +2,7 @@
 use super::{
     checkpoint::{Node, StructuredSummary},
     engine::Operation,
-    records::{RecordBatch, RecordSelection},
+    records::RecordSelection,
     Item, RecordContext,
 };
 use crate::{
@@ -19,6 +19,7 @@ pub(super) struct Calls<'a, 'b> {
     pub max: u64,
     pub input_budget: u64,
     pub failed_after_prefix: bool,
+    pub draft: &'a mut Option<super::generation::GenerationDraft>,
 }
 impl Calls<'_, '_> {
     pub fn count(&self, prompt: &str, payload: &Value) -> Result<u64, String> {
@@ -36,7 +37,7 @@ impl Calls<'_, '_> {
             .map(|e| e.tokens)
             .ok_or_else(|| "Summary token accounting unavailable".into())
     }
-    fn call(&mut self, prompt: &str, payload: &Value) -> Result<Option<Value>, String> {
+    pub(super) fn call(&mut self, prompt: &str, payload: &Value) -> Result<Option<Value>, String> {
         if (self.stop)() {
             return Err("Compaction interrupted or deadline reached".into());
         }
@@ -46,7 +47,6 @@ impl Calls<'_, '_> {
         if self.count(prompt, payload)? >= self.input_budget {
             return Err("Summary source exceeds model capacity".into());
         }
-        *self.used += 1;
         let content = payload.to_string();
         let request = SummaryRequest {
             system_prompt: prompt,
@@ -59,9 +59,13 @@ impl Calls<'_, '_> {
             .max_retries
             .min(self.op.policy.max_retries_per_job);
         for attempt in 0..=retries {
+            if *self.used >= self.op.policy.max_summary_jobs {
+                return Err("Compaction job budget exhausted".into());
+            }
             if (self.stop)() {
                 return Err("Compaction interrupted or deadline reached".into());
             }
+            *self.used += 1;
             match self.op.agent.summarize_with_control(&request, self.stop) {
                 Ok(reply) => {
                     let output = reply.usage.as_ref().map(|u| u.output_tokens);
@@ -99,163 +103,7 @@ impl Calls<'_, '_> {
         chunk: u64,
         previous_target: &str,
     ) -> Result<Node, String> {
-        let mut completed = None;
-        match self.summarize_inner(src, children, chunk, previous_target, &mut completed) {
-            Err(error) if !(self.stop)() => {
-                if let Some((length, context)) = completed {
-                    self.failed_after_prefix = true;
-                    prefix_node(src, children, length, context)
-                } else {
-                    Err(error)
-                }
-            }
-            result => result,
-        }
-    }
-    fn summarize_inner(
-        &mut self,
-        src: &[Item],
-        children: &[&Node],
-        chunk: u64,
-        previous_target: &str,
-        completed: &mut Option<(usize, RecordContext)>,
-    ) -> Result<Node, String> {
-        let mut sources: Vec<Value> = if children.is_empty() {
-            src.iter().map(|i|json!({"itemId":i.id,"message":i.message,"fact":i.fact,"observationProvenance":i.provenance})).collect()
-        } else {
-            children.iter().map(|n|json!({"childId":n.id,"summary":n.summary,"sourceItemIds":n.source_item_ids})).collect()
-        };
-        let units: Vec<(String, usize)> = if children.is_empty() {
-            src.iter().map(|i| (i.id.clone(), 1)).collect()
-        } else {
-            children
-                .iter()
-                .map(|n| (n.id.clone(), n.source_item_ids.len()))
-                .collect()
-        };
-        let prompt = include_str!("../../../config/event-record-prompt.md");
-        let mut target = previous_target.to_owned();
-        let mut records = vec![];
-        let mut cursor = 0;
-        let mut continuations = 0;
-        let mut next_limit = usize::MAX;
-        let mut output_retries = 0;
-        while cursor < sources.len() {
-            if *self.used >= self.op.policy.max_summary_jobs
-                || continuations > self.op.policy.max_continuations
-            {
-                if let Some((length, context)) = completed.take() {
-                    return prefix_node(src, children, length, context);
-                }
-                return Err(
-                    "Compact job or continuation budget exhausted before a complete input unit"
-                        .into(),
-                );
-            }
-            let payload_for = |part: &[Value]| {
-                let facts: Vec<Value> = part
-                    .iter()
-                    .flat_map(|s| {
-                        s.get("fact")
-                            .filter(|f| !f.is_null())
-                            .cloned()
-                            .into_iter()
-                            .chain(
-                                s["summary"]["requiredFactIds"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .cloned(),
-                            )
-                    })
-                    .collect();
-                json!({"operation":"compact_records","sources":part,"requiredFactIds":facts,"previousTarget":target})
-            };
-            let overhead = self.count(prompt, &payload_for(&[]))?;
-            // Binary search uses the actual provider payload counter, not event count/bytes.
-            let mut lo = 0;
-            let mut hi = (sources.len() - cursor).min(next_limit);
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                let tokens = self.count(prompt, &payload_for(&sources[cursor..cursor + mid]))?;
-                if tokens < self.input_budget
-                    && (tokens.saturating_sub(overhead) <= chunk || mid == 1)
-                {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            if lo == 0 {
-                // A single item can exceed the soft chunk budget, but never model capacity.
-                // Split only its text at UTF-8 boundaries; retain its status and ordering.
-                split_source(&mut sources, cursor)?;
-                continue;
-            }
-            let payload = payload_for(&sources[cursor..cursor + lo]);
-            let Some(raw) = self.call(prompt, &payload)? else {
-                output_retries += 1;
-                if output_retries > self.op.policy.max_continuations {
-                    return Err("Compact output continuation budget exhausted".into());
-                }
-                if lo > 1 {
-                    next_limit = lo.div_ceil(2);
-                } else {
-                    split_source(&mut sources, cursor)?;
-                    next_limit = 1;
-                }
-                continue;
-            };
-            next_limit = usize::MAX;
-            let batch: RecordBatch =
-                serde_json::from_value(raw).map_err(|_| "Invalid compact records schema")?;
-            let ids = sources[cursor..cursor + lo]
-                .iter()
-                .map(|s| {
-                    s["itemId"]
-                        .as_str()
-                        .or_else(|| s["childId"].as_str())
-                        .map(str::to_owned)
-                        .ok_or("Missing compact source ID")
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let consumed = batch.consumed(&ids)?;
-            if !batch.done {
-                continuations += 1;
-            }
-            let context = batch.into_context();
-            target = context.target;
-            records.extend(context.records);
-            cursor += consumed;
-            let matches = |value: &Value, id: &str| {
-                value["itemId"]
-                    .as_str()
-                    .or_else(|| value["childId"].as_str())
-                    .is_some_and(|v| v == id || v.starts_with(&format!("{id}/")))
-            };
-            let count = units
-                .iter()
-                .take_while(|(id, _)| !sources[cursor..].iter().any(|s| matches(s, id)))
-                .count();
-            if count > 0
-                && sources[..cursor]
-                    .last()
-                    .is_some_and(|last| matches(last, &units[count - 1].0))
-            {
-                *completed = Some((
-                    units[..count].iter().map(|(_, length)| *length).sum(),
-                    RecordContext {
-                        target: target.clone(),
-                        records: records.clone(),
-                    },
-                ));
-            }
-        }
-        Node::new(
-            src,
-            children,
-            StructuredSummary::from_records(RecordContext { target, records }, src),
-        )
+        super::generation::summarize(self, src, children, chunk, previous_target)
     }
     pub fn select(
         &mut self,
@@ -379,7 +227,7 @@ impl Calls<'_, '_> {
     }
 }
 
-fn split_source(sources: &mut Vec<Value>, cursor: usize) -> Result<(), String> {
+pub(super) fn split_source(sources: &mut Vec<Value>, cursor: usize) -> Result<(), String> {
     let source = &sources[cursor];
     let path = if source.get("message").is_some() {
         "/message/content"
@@ -420,7 +268,7 @@ fn split_source(sources: &mut Vec<Value>, cursor: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn prefix_node(
+pub(super) fn prefix_node(
     src: &[Item],
     children: &[&Node],
     length: usize,
@@ -471,8 +319,7 @@ mod tests {
             if self.1 == Some(self.0.borrow().len() - 1) {
                 return Err("later batch failed".into());
             }
-            let last = p["sources"].as_array().unwrap().last().unwrap();
-            Ok(SummaryResponse{content:json!({"target":"work","records":[{"action":"inspect","change":"read file"}],"processedThrough":last["itemId"],"done":true}).to_string(),finish_reason:"stop".into(),usage:None})
+            Ok(SummaryResponse{content:json!({"target":"work","records":[{"action":"inspect","change":"read file"}],"signal":"done"}).to_string(),finish_reason:"stop".into(),usage:None})
         }
     }
     fn generate_chunks(
@@ -543,8 +390,9 @@ mod tests {
             used: &mut used,
             stop: &|| false,
             max: 200,
-            input_budget: 5000,
+            input_budget: 20000,
             failed_after_prefix: false,
+            draft: &mut None,
         };
         let node = calls.summarize(&src, &[], chunk, "").unwrap();
         let payloads = seen.borrow().clone();

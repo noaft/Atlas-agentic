@@ -1,7 +1,10 @@
 //! Source-addressed model context and validated derived checkpoints.
 mod cache;
 mod checkpoint;
+mod drafts;
 mod engine;
+mod generation;
+pub(crate) use drafts::DraftCache;
 mod ledger;
 mod record_ops;
 mod records;

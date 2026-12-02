@@ -51,6 +51,9 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
+    pub(crate) fn discard_compaction_draft(&self, id: &ConversationId) -> Result<(), String> {
+        self.store.discard_compaction_draft(id)
+    }
     #[cfg(test)]
     pub fn new(store: ConversationStore) -> Self {
         let settings_store = test_settings_store();
@@ -1371,7 +1374,9 @@ where
 
 #[tauri::command]
 pub fn cancel_compaction(id: String, state: State<'_, DesktopState>) -> Result<(), String> {
-    state.active_requests.cancel(&parse_id(&id)?)
+    let id = parse_id(&id)?;
+    state.active_requests.cancel(&id)?;
+    state.discard_compaction_draft(&id)
 }
 
 #[tauri::command]

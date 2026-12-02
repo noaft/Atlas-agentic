@@ -91,6 +91,15 @@ metadata through `independent_token_limits`. The event planner enforces the
 input limit even when the provider publishes no combined window. Independent
 maxima never imply a combined capacity.
 
+## Compaction source identity
+
+ModelProvider and Agent expose an optional non-secret `model_source` identity.
+Production adapters report the configured provider and normalized endpoint hash;
+LocalAgent forwards it without inferring identity from a model name. Compaction
+uses it with requested model, limits, request/policy and source fingerprints to
+validate passive RAM drafts. Unknown identities permit continuation within one
+operation but disable cross-operation draft reuse. No credentials are included.
+
 ## Summary generation
 
 The agent and provider expose `summarize_with_control` for compaction. All five
@@ -147,6 +156,14 @@ exhaustion preserve activated incomplete work, return failure with its saved
 identity, and wait for user input. No retries after Stop/final/restart.
 
 ## Compaction policy settings
+
+`max_continuations` bounds additional accepted generation turns for a fixed
+source batch within one explicitly authorized operation. Repairs reuse
+`max_retries_per_job`; every inference, including transport retries, also
+consumes `max_summary_jobs`, and all calls share the operation deadline.
+Continuations recount fixed sources, accumulated receipts and protocol overhead.
+A later explicit operation gets fresh configured limits; no internal loop resets
+them. Existing global and provider/model-scoped User Settings apply unchanged.
 
 The optional `compaction` settings record stores a global policy and independent
 policies keyed by provider source ID and requested model ID. Policy fields use

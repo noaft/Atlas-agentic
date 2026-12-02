@@ -2,19 +2,23 @@ use super::records::*;
 use serde_json::json;
 
 #[test]
-fn continuation_requires_a_complete_progressing_prefix_and_native_ids() {
-    let ids = vec!["a".to_string(), "b".to_string()];
-    let partial = json!({"target":"goal","records":[{"action":"edit","change":"src/a.rs"}],"processedThrough":"a","done":false});
-    let batch: RecordBatch = serde_json::from_value(partial).unwrap();
-    assert_eq!(batch.consumed(&ids).unwrap(), 1);
-    let context = batch.into_context();
-    assert!(!context.records[0].id.is_empty());
-    assert!(serde_json::from_value::<RecordBatch>(json!({"target":"goal","records":[{"id":"forged","action":"x","change":"y"}],"processedThrough":"a","done":false})).is_err());
-    let bad: RecordBatch = serde_json::from_value(
+fn generation_signal_applies_final_records_and_runtime_assigns_ids() {
+    let mut target = String::new();
+    let mut accepted = vec![];
+    let first: RecordBatch = serde_json::from_value(json!({"target":"goal","records":[{"action":"edit","change":"src/a.rs"}],"signal":"continue"})).unwrap();
+    assert!(!first.append(&mut target, &mut accepted).unwrap());
+    let last: RecordBatch = serde_json::from_value(json!({"target":"goal updated","records":[{"action":"check","change":"tests fail"}],"signal":"done"})).unwrap();
+    assert!(last.append(&mut target, &mut accepted).unwrap());
+    assert_eq!(accepted.len(), 2);
+    assert_eq!(target, "goal updated");
+    assert!(!accepted.remove(0).into_record().id.is_empty());
+    for raw in [
         json!({"target":"goal","records":[],"processedThrough":"a","done":true}),
-    )
-    .unwrap();
-    assert!(bad.consumed(&ids).is_err());
+        json!({"target":"goal","records":[{"id":"forged","action":"x","change":"y"}],"signal":"done"}),
+        json!({"target":"goal","records":[],"signal":"invalid"}),
+    ] {
+        assert!(serde_json::from_value::<RecordBatch>(raw).is_err());
+    }
 }
 
 #[test]
@@ -42,19 +46,18 @@ fn selector_partitions_ids_and_keeps_original_records_exactly() {
 }
 
 #[test]
-fn blank_records_unknown_ids_and_invented_fields_are_rejected() {
-    let ids = vec!["a".into()];
-    for value in [
-        json!({"target":"x","records":[{"action":" ","change":"x"}],"processedThrough":"a","done":true}),
-        json!({"target":"x","records":[],"processedThrough":"unknown","done":true}),
+fn blank_records_and_no_progress_leave_accepted_data_unchanged() {
+    let mut target = "original".to_owned();
+    let mut records = vec![];
+    for raw in [
+        json!({"target":"x","records":[{"action":" ","change":"x"}],"signal":"done"}),
+        json!({"target":"x","records":[],"signal":"continue"}),
     ] {
-        let batch: RecordBatch = serde_json::from_value(value).unwrap();
-        assert!(batch.consumed(&ids).is_err());
+        let batch: RecordBatch = serde_json::from_value(raw).unwrap();
+        assert!(batch.append(&mut target, &mut records).is_err());
+        assert_eq!(target, "original");
+        assert!(records.is_empty());
     }
-    assert!(serde_json::from_value::<RecordBatch>(
-        json!({"target":"x","records":[],"processedThrough":"a","done":true,"tool":"write"})
-    )
-    .is_err());
 }
 
 #[test]

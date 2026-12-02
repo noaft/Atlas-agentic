@@ -34,16 +34,11 @@ impl ModelProvider for Records {
     fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
         let p: Value = serde_json::from_str(r.content).unwrap();
         self.calls.borrow_mut().push(p.clone());
-        let sources = p["sources"].as_array().unwrap();
-        let id = sources[0]["itemId"]
-            .as_str()
-            .or_else(|| sources[0]["childId"].as_str())
-            .unwrap();
         Ok(SummaryResponse {
             content: if self.broken {
                 "{\"records\":[".into()
             } else {
-                json!({"target":"Fix authentication","records":[{"action":"Limit retries","change":"Changed src/auth.rs; desktop remains unchecked"}],"processedThrough":id,"done":sources.len()==1}).to_string()
+                json!({"target":"Fix authentication","records":[{"action":"Limit retries","change":if p["accepted"]["records"].as_array().is_none_or(|r|r.is_empty()){"Changed src/auth.rs; desktop remains unchecked"}else{"Remaining authentication work is unchecked"}}],"signal":if p["accepted"]["records"].as_array().is_none_or(|r|r.is_empty()){"continue"}else{"done"}}).to_string()
             },
             finish_reason: "stop".into(),
             usage: None,
@@ -67,7 +62,7 @@ fn fixture(
     store.append_turn(&saved.id, "recent1", "answer1").unwrap();
     store.append_turn(&saved.id, "recent2", "answer2").unwrap();
     let calls = Rc::new(RefCell::new(vec![]));
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100\nmax_retries_per_job=0").unwrap();
     let runtime = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(Records {
@@ -78,7 +73,7 @@ fn fixture(
     (dir, store, runtime, calls, saved.id)
 }
 #[test]
-fn record_batches_continue_without_repeating_consumed_input_and_survive_restart() {
+fn record_batches_continue_with_fixed_input_and_survive_restart() {
     let (_dir, store, runtime, calls, id) = fixture(false);
     ConversationService::new(&runtime, &store, 40)
         .compact(&id, &mut |_| {})
@@ -98,10 +93,7 @@ fn record_batches_continue_without_repeating_consumed_input_and_survive_restart(
                 .collect::<Vec<_>>()))
             .collect::<Vec<_>>()
     );
-    assert_ne!(
-        calls[0]["sources"][0]["itemId"],
-        calls[1]["sources"][0]["itemId"]
-    );
+    assert_eq!(calls[0]["sources"], calls[1]["sources"]);
     let view = store.compaction_view(&id).unwrap();
     let encoded = serde_json::to_value(view).unwrap();
     let context = &encoded["roots"][0]["summary"]["recordContext"];
@@ -174,9 +166,7 @@ impl ModelProvider for Cleanup {
                 .push(format!("selector-context:{}", p["latestConversation"]));
             selection
         } else {
-            let sources = p["sources"].as_array().unwrap();
-            let last = sources.last().unwrap()["itemId"].clone();
-            json!({"target":"Keep authentication correct","records":[{"action":"obsolete inspection","change":"obsolete-marker ".repeat(45)}],"processedThrough":last,"done":true})
+            json!({"target":"Keep authentication correct","records":[{"action":"obsolete inspection","change":"obsolete-marker ".repeat(45)}],"signal":"done"})
         };
         Ok(SummaryResponse {
             content: content.to_string(),
@@ -278,12 +268,11 @@ impl ModelProvider for TruncatedOnce {
                 usage: None,
             });
         }
-        let sources = p["sources"].as_array().unwrap();
-        Ok(SummaryResponse{content:json!({"target":"Continue safely","records":[{"action":"Inspect","change":"Read src/auth.rs; no edits"}],"processedThrough":sources.last().unwrap()["itemId"],"done":true}).to_string(),finish_reason:"stop".into(),usage:None})
+        Ok(SummaryResponse{content:json!({"target":"Continue safely","records":[{"action":"Inspect","change":"Read src/auth.rs; no edits"}],"signal":"done"}).to_string(),finish_reason:"stop".into(),usage:None})
     }
 }
 #[test]
-fn truncated_output_retries_smaller_sources_without_applying_partial_json() {
+fn truncated_output_retries_fixed_sources_without_applying_partial_json() {
     let (_dir, store, _, _, id) = fixture(false);
     let calls = Rc::new(RefCell::new(vec![]));
     let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100").unwrap();
@@ -298,15 +287,14 @@ fn truncated_output_retries_smaller_sources_without_applying_partial_json() {
         .unwrap();
     let calls = calls.borrow();
     assert!(calls.len() >= 2);
-    assert!(
-        calls[1]["sources"].as_array().unwrap().len()
-            < calls[0]["sources"].as_array().unwrap().len()
-    );
+    assert_eq!(calls[1]["sources"], calls[0]["sources"]);
+    assert_eq!(calls[1]["accepted"], calls[0]["accepted"]);
+    assert!(calls[1]["retryFeedback"].is_string());
     assert!(store.compaction_view(&id).unwrap().warnings.is_empty());
 }
 
 #[test]
-fn job_limit_publishes_complete_prefix_and_leaves_the_tail_raw() {
+fn job_limit_cannot_publish_a_batch_without_done() {
     let (_dir, store, _, _, id) = fixture(false);
     let calls = Rc::new(RefCell::new(vec![]));
     let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100\nmax_summary_jobs=1").unwrap();
@@ -317,13 +305,14 @@ fn job_limit_publishes_complete_prefix_and_leaves_the_tail_raw() {
             broken: false,
         }),
     ))]));
-    ConversationService::new(&runtime, &store, 40)
+    assert!(ConversationService::new(&runtime, &store, 40)
         .compact(&id, &mut |_| {})
-        .unwrap();
+        .is_err());
     assert_eq!(calls.borrow().len(), 1);
     let view = store.compaction_view(&id).unwrap();
     assert!(view.warnings.is_empty());
-    assert_eq!(view.roots[0].source_item_ids.len(), 1);
+    assert!(view.checkpoint_id.is_none());
+    assert!(view.roots.is_empty());
     assert_eq!(store.load(&id).unwrap().messages.len(), 6);
 }
 

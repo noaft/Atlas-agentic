@@ -71,6 +71,13 @@ impl DeepSeekProvider {
 }
 
 impl ModelProvider for DeepSeekProvider {
+    fn model_source(&self) -> Option<crate::settings::ModelSource> {
+        crate::settings::providers::source_for(
+            crate::settings::ProviderId::Deepseek,
+            &self.config.base_url,
+        )
+        .ok()
+    }
     fn is_retryable_error(&self, error: &str) -> bool {
         super::retry::is_transient(error) || matches!(error, RESOURCE_INTERRUPTION | EARLY_END)
     }

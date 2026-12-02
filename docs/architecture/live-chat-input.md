@@ -38,6 +38,8 @@ cancellation. The UI remains in Stopping until the request worker exits. Inferen
 its own bounds before cancellation is observed.
 Stop cannot undo a completed side effect. The retained answer is marked Stopped,
 including after reopening the conversation; an empty stopped answer is valid.
+Stop also invalidates the owning conversation's passive compaction draft; an
+older worker cannot restore the evicted draft after cancellation.
 
 ## Native ownership and inbox
 

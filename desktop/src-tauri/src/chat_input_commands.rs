@@ -40,7 +40,11 @@ fn stop_with_cursor_impl(
     state
         .processes
         .turns
-        .cancel_with_cursor(scope.id(), request_id, cursor)
+        .cancel_with_cursor(scope.id(), request_id, cursor)?;
+    if let Some(id) = &context.conversation_id {
+        state.discard_compaction_draft(id)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

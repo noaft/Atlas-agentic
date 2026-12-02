@@ -15,6 +15,9 @@ pub struct AgentRequest<'a> {
     pub max_output_tokens: Option<u64>,
 }
 pub trait Agent {
+    fn model_source(&self) -> Option<crate::settings::ModelSource> {
+        None
+    }
     fn is_retryable_error(&self, _error: &str) -> bool {
         false
     }
