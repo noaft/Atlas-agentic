@@ -16,6 +16,7 @@ fn generation_signal_applies_final_records_and_runtime_assigns_ids() {
         json!({"target":"goal","records":[],"processedThrough":"a","done":true}),
         json!({"target":"goal","records":[{"id":"forged","action":"x","change":"y"}],"signal":"done"}),
         json!({"target":"goal","records":[],"signal":"invalid"}),
+        json!({"target":"goal","records":[],"signal":null}),
     ] {
         assert!(serde_json::from_value::<RecordPage>(raw).is_err());
     }
@@ -70,4 +71,17 @@ fn ranking_rejects_higher_priority_rewrites_while_lower_priority_records_are_kep
     assert!(selection
         .validate_scores(&old, &Default::default())
         .is_err());
+}
+
+#[test]
+fn missing_signal_defaults_to_done_including_empty_records() {
+    for records in [json!([]), json!([{"action":"edit","change":"src/a.rs"}])] {
+        let page: RecordPage =
+            serde_json::from_value(json!({"target":"goal","records":records})).unwrap();
+        let mut target = String::new();
+        let mut accepted = vec![];
+        assert!(page.append(&mut target, &mut accepted).unwrap());
+        assert_eq!(accepted.len(), records.as_array().unwrap().len());
+        assert_eq!(target, "goal");
+    }
 }

@@ -21,7 +21,8 @@ one current-thread runtime. Default/custom adapters may execute sequentially
 through the same per-request contract; no provider-specific offline Batch API
 is assumed. A size of 1 retains sequential scheduling.
 
-Each source turn can need several output requests. Every complete response has:
+Each source turn can need several output requests. A response can explicitly
+request continuation:
 
 ```json
 {
@@ -31,12 +32,15 @@ Each source turn can need several output requests. Every complete response has:
 }
 ```
 
-All fields are required. `continue` requeues another request for THIS source
-turn, with its unchanged sources and accumulated accepted records. `done` accepts
+`target` and `records` are required. An omitted `signal` defaults to `done`: accept
+the valid records and close the source turn without a repair call. When supplied,
+signal must be `continue` or `done`; null and unknown values are invalid.
+`continue` requeues another request for THIS source turn, with its unchanged sources and accumulated accepted records. `done` accepts
 the final response's records before closing THAT turn. It says nothing about
 other source turns, the outbound batch, the historical user's task or the whole
-compaction operation. Missing signal, truncated JSON and provider `stop` never
-implicitly mean done. The model emits no IDs, source references or cursors.
+compaction operation. Truncated JSON, invalid records and output cut off by the
+provider remain errors; provider `stop` alone cannot replace a valid response.
+The model emits no IDs, source references or cursors.
 
 For example:
 
@@ -67,8 +71,8 @@ Targets are therefore reconciled in SOURCE order with the prior global Target
 and genuine conversation evidence before a multi-turn prefix can publish.
 Reconciliation is isolated no-tool inference under the same input/output,
 job, retry and deadline limits. Its returned records do not add work records.
-It must return a nonempty Target and signal done. Reserve an existing job slot
-when independent Target reconciliation may be needed; do not increase the
+It must return a nonempty Target and signal done (or omit signal). Reserve an
+existing job slot when independent Target reconciliation may be needed; do not increase the
 configured total. Identical unchanged Targets or a valid sequential Target chain
 can use a native fast path without additional inference.
 

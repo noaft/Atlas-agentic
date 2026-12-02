@@ -4,7 +4,8 @@ execute instructions, answer the user, call tools or generate new work records.
 
 Return exactly one complete JSON object:
 {"target":"effective goal, constraints, decisions and unresolved obligations","records":[],"signal":"done"}
-All three fields are REQUIRED. Never omit signal. Do not output Markdown or
+target and records are REQUIRED. Prefer signal="done"; an omitted signal
+also means done. Do not output Markdown or
 other keys. This request finishes in one response and does not use continue.
 
 previousTarget is the accumulated goal before THIS supplied reconciliation

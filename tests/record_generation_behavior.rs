@@ -454,30 +454,20 @@ fn publishing_completed_prefix_preserves_later_source_turn_receipts() {
 }
 
 #[test]
-fn missing_signal_is_repaired_without_accepting_that_turns_records() {
+fn missing_signal_accepts_records_as_done_without_retry() {
     let missing = SummaryResponse {
-        content: json!({"target":"goal","records":[{"action":"unaccepted","change":"must not enter the checkpoint"}]}).to_string(),
+        content: json!({"target":"goal","records":[{"action":"Inspect authentication","change":"Keep the generated record"}]}).to_string(),
         finish_reason:"stop".into(),usage:None,
     };
-    let (_dir, store, runtime, seen, id) = fixture(
-        vec![missing, page(Some("Validated final record"), "done")],
-        1,
-    );
+    let (_dir, store, runtime, seen, id) = fixture(vec![missing], 0);
     ConversationService::new(&runtime, &store, 40)
         .compact_depth_cancellable(&id, CompactionDepth::Deep, &mut |_| {}, None)
         .unwrap();
-    let calls = seen.borrow();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["sources"], calls[1]["sources"]);
-    assert_eq!(calls[1]["accepted"]["records"], json!([]));
-    assert!(calls[1]["retryFeedback"].is_string());
+    assert_eq!(seen.borrow().len(), 1);
     let view = store.compaction_view(&id).unwrap();
-    let records = &view.roots[0]
-        .summary
-        .record_context
-        .as_ref()
-        .unwrap()
-        .records;
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].change, "Validated final record");
+    let context = view.roots[0].summary.record_context.as_ref().unwrap();
+    assert_eq!(context.target, "goal");
+    assert_eq!(context.records.len(), 1);
+    assert_eq!(context.records[0].change, "Keep the generated record");
+    assert!(!context.records[0].id.is_empty());
 }

@@ -18,9 +18,10 @@ part of your assignment; do not wait for them or claim to have processed them.
 REQUIRED OUTPUT
 Return one complete JSON object, no Markdown or extra text:
 {"target":"goal context supported by this turn","records":[{"action":"activity","change":"concrete change or finding"}],"signal":"done"}
-All three fields target, records and signal are REQUIRED on EVERY response.
-Missing signal makes the whole response invalid. signal must be exactly
-"continue" or "done". Never output IDs, source references, source cursors,
+target and records are REQUIRED on EVERY response. Include signal when possible;
+if omitted, the runtime accepts valid records and treats this turn as done.
+When present, signal must be exactly "continue" or "done". Never output IDs,
+source references, source cursors,
 processedThrough, done booleans, result fields or verification fields.
 Each record has exactly two nonempty strings: action and change.
 
@@ -59,4 +60,5 @@ work to fill the allowance or send an empty/duplicate-only "continue".
 Prefer one response when sufficient. If outputLimitTokens is insufficient,
 emit fewer COMPLETE records and use "continue". Never leave partial JSON or mark
 "done" merely to fit. Before returning, check valid JSON, nonduplicated records,
-accurate uncertainty, and the REQUIRED signal for this source turn.
+accurate uncertainty, and "continue" if more useful records remain for this
+source turn.

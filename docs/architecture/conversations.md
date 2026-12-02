@@ -68,8 +68,10 @@ budget. Pins, source coverage, owners, steering and active/historical boundaries
 remain protected. An outbound request batch schedules independent source turns;
 its default maximum size is 3 and is configurable in User Settings.
 
-Each response contains a local Target, new records and a required
-`signal: continue | done` for its SOURCE TURN. Continuations keep that turn's
+Each response contains a local Target and new records, with an optional
+`signal: continue | done` for its SOURCE TURN. Missing signal means done and
+accepts valid records without a repair call. Invalid signal values or truncated
+responses remain errors. Continuations keep that turn's
 sources and its own receipts; completed siblings are not resent. Final response
 records are accepted before the turn closes. Apply all sibling results serially,
 then reconcile independent Targets in bounded source-ordered windows before

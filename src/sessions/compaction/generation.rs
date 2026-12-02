@@ -570,7 +570,7 @@ fn schedule(calls: &mut Calls<'_, '_>, draft: &mut GenerationDraft) -> Result<()
                         terminal.get_or_insert(error);
                     } else {
                         attempt.repairs += 1;
-                        attempt.feedback=Some("The previous response was invalid, truncated or added no new record. Return complete JSON containing target, records and the REQUIRED signal for this source turn. Keep its sources and receipts unchanged.");
+                        attempt.feedback=Some("The previous response was invalid, truncated or added no new record. Return complete JSON containing target and records; use signal continue only if this source turn needs another page. Keep its sources and receipts unchanged.");
                     }
                 }
             }

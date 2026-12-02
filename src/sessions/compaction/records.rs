@@ -48,10 +48,11 @@ impl RecordDraft {
         Record::new(self.action, self.change)
     }
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum GenerationSignal {
     Continue,
+    #[default]
     Done,
 }
 #[derive(Debug, Deserialize)]
@@ -59,6 +60,7 @@ pub(super) enum GenerationSignal {
 pub(super) struct RecordPage {
     target: String,
     records: Vec<RecordDraft>,
+    #[serde(default)]
     signal: GenerationSignal,
 }
 impl RecordPage {
