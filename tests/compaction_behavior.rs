@@ -375,7 +375,7 @@ fn failure_fixture(
 ) {
     let calls = std::rc::Rc::default();
     let chat_calls = std::rc::Rc::default();
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nauto_enabled=true\ntrigger_percent=55\ntarget_percent=40").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nauto_enabled=true\ntrigger_percent=55\ntarget_percent=40\nrequest_batch_size=1").unwrap();
     let rt = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(FailingSummary {

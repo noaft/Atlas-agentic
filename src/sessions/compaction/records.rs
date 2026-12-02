@@ -56,12 +56,21 @@ pub(super) enum GenerationSignal {
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RecordBatch {
+pub(super) struct RecordPage {
     target: String,
     records: Vec<RecordDraft>,
     signal: GenerationSignal,
 }
-impl RecordBatch {
+impl RecordPage {
+    pub(super) fn reconciled_target(self) -> Result<String, String> {
+        if self.target.trim().is_empty()
+            || !matches!(self.signal, GenerationSignal::Done)
+            || self.records.iter().any(|r| !r.valid())
+        {
+            return Err("Invalid reconciled Target".into());
+        }
+        Ok(self.target)
+    }
     pub fn append(
         self,
         target: &mut String,

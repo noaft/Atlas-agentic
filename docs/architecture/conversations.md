@@ -62,29 +62,30 @@ Compaction uses the effective model with an isolated prompt and no tools.
 The compact context contains a Target and records. The Target tracks the goal
 and current constraints. Each record describes an action and what changed.
 Atlas assigns record IDs and derives source coverage and native facts from the
-session. Consecutive eligible historical events are gathered across completed
-turn boundaries and packed into batches; a turn boundary alone does not start
-a new model call. Batches stop at pins, existing coverage, skipped sources,
-owner changes and the boundary between historical and active-turn evidence.
-The provider counts proposed source chunks against the soft chunk budget and
-hard model input limit. One fixed batch can require several output turns.
-Each complete JSON response contains Target, new records and a separate
-`signal: continue | done`; source cursors and done booleans are not output fields.
-Continuations receive the same sources plus accepted Target/record receipts.
-Final-turn records are accepted before `done` closes the batch. Only completed
-batches replace raw coverage; an unfinished batch remains raw. Truncated or
-malformed envelopes add no records and get bounded repair feedback.
+session. Consecutive eligible historical events are packed across conversation
+turn boundaries into compaction source turns, each with a default 10% token
+budget. Pins, source coverage, owners, steering and active/historical boundaries
+remain protected. An outbound request batch schedules independent source turns;
+its default maximum size is 3 and is configurable in User Settings.
 
-A conversation-owned RAM draft can survive an incomplete operation and resume
-only on a later explicitly authorized operation with matching source, owner,
-provider/model, request and policy. Stop, deletion, explicit eviction and restart
-invalidate it. Unknown provider identities disable cross-operation draft reuse.
-No background generation resumes after final. A verified prefix published by
-the same operation rebases the remaining draft instead of discarding later
-batch receipts. Complete earlier batches can
-survive a later failure only through validated, reducing checkpoints whose whole
-request fits. See [record generation](record-generation.md) for the signal,
-retry, capacity, RAM ownership and resumption contract.
+Each response contains a local Target, new records and a required
+`signal: continue | done` for its SOURCE TURN. Continuations keep that turn's
+sources and its own receipts; completed siblings are not resent. Final response
+records are accepted before the turn closes. Apply all sibling results serially,
+then reconcile independent Targets in bounded source-ordered windows before
+publishing, preserving fold progress across explicit operations. Only a
+contiguous completed prefix at an original-item boundary replaces raw coverage.
+Malformed/truncated pages add no records and use bounded repair feedback.
+
+Conversation-owned RAM retains unfinished turns and completed later siblings.
+Explicit later operations can reuse matching drafts; Stop, deletion, eviction,
+restart or incompatible source/authority/provider/model/request/policy changes
+invalidate them. A verified prefix published by the same operation rebases
+remaining ranges without dropping later receipts or resending completed turns.
+No background generation resumes after final. Complete earlier turns can survive
+later failure only through validated reducing checkpoints whose entire request
+fits. See [record generation](record-generation.md) for scheduler, reconciliation,
+limits, cancellation and RAM ownership.
 
 Record selection runs when the compact context exceeds its soft budget.
 Keep preserves record IDs, Drop removes derived content, and Join replaces
@@ -99,7 +100,8 @@ successful execution read never changes a failed execution into success.
 Automatic compaction is opt-in. The defaults trigger at 90% of the effective
 input budget, use a 20% soft compact context budget and a 10% soft source chunk
 budget, and allow up to two selection rounds. The shared operation defaults to
-12 jobs, up to five additional transport attempts per job, and a 120-second
+12 model attempts across extraction/reconciliation/retries, up to five additional
+transport attempts per request, and a 120-second
 deadline. Desktop Compaction Settings can override all controls globally or by
 provider source and requested model. CLI and desktop use the same saved policy
 and prioritize the scoped policy, global policy, then agent defaults.

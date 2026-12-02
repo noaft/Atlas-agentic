@@ -41,6 +41,8 @@ pub struct EventCompactionPolicy {
     pub headroom_percent: u64,
     #[serde(default = "default_max_continuations")]
     pub max_continuations: usize,
+    #[serde(default = "default_request_batch_size")]
+    pub request_batch_size: usize,
     pub recent_exchanges: usize,
     pub recent_work_units: usize,
     pub leaf_output_tokens: u64,
@@ -91,6 +93,7 @@ impl EventCompactionPolicy {
             || !(1..=100).contains(&self.packing_factor)
             || !(1..100).contains(&self.headroom_percent)
             || !(1..=32).contains(&self.max_continuations)
+            || !(1..=128).contains(&self.request_batch_size)
             || self.target_percent == 0
             || self.target_percent >= self.trigger_percent
             || self.trigger_percent >= 100
@@ -149,4 +152,8 @@ fn default_headroom_percent() -> u64 {
 
 fn default_max_continuations() -> usize {
     EventCompactionPolicy::default().max_continuations
+}
+
+fn default_request_batch_size() -> usize {
+    EventCompactionPolicy::default().request_batch_size
 }

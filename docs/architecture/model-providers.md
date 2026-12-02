@@ -115,6 +115,15 @@ explicit output limit. The request contains no tools or images. The adapter
 returns visible text, finish reason and optional provider usage, excluding
 private reasoning. DeepSeek disables thinking for this request.
 
+Summary request batches use ModelProvider/Agent `summarize_batch_with_control`
+with one ordered per-request Result. Production adapters overlap admitted summary
+HTTP requests on one current-thread runtime, poll caller cancellation without
+requiring Send/Sync, and finish/drop every request before returning. Custom
+providers have a sequential fallback. Runtime `request_batch_size` (default 3,
+range 1..128) controls admission alongside the shared job budget; it is available
+in global and provider/model-scoped User Settings. Batch API support does not
+imply a provider-specific offline Batch service or alter normal chat inference.
+
 ## Usage display
 
 Model discovery preserves optional provider-reported `contextWindow` and
@@ -158,7 +167,7 @@ identity, and wait for user input. No retries after Stop/final/restart.
 ## Compaction policy settings
 
 `max_continuations` bounds additional accepted generation turns for a fixed
-source batch within one explicitly authorized operation. Repairs reuse
+source turn within one explicitly authorized operation. Repairs reuse
 `max_retries_per_job`; every inference, including transport retries, also
 consumes `max_summary_jobs`, and all calls share the operation deadline.
 Continuations recount fixed sources, accumulated receipts and protocol overhead.

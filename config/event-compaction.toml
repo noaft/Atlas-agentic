@@ -17,3 +17,5 @@ selection_rounds = 2
 packing_factor = 2
 headroom_percent = 80
 max_continuations = 4
+
+request_batch_size = 3

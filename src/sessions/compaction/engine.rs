@@ -1083,6 +1083,7 @@ mod tests {
         let agent = LocalAgent::new(def, Box::new(BatchProbe(seen.clone(), fail_after, context)));
         let policy = EventCompactionPolicy {
             recent_exchanges: 0,
+            request_batch_size: if fail_after.is_some() { 1 } else { 3 },
             ..Default::default()
         };
         let selection = operate(

@@ -98,6 +98,17 @@ pub trait Agent {
         response
     }
 
+    fn summarize_batch_with_control(
+        &self,
+        requests: &[crate::models::SummaryRequest<'_>],
+        interrupted: &dyn Fn() -> bool,
+    ) -> Vec<Result<crate::models::SummaryResponse, String>> {
+        requests
+            .iter()
+            .map(|request| self.summarize_with_control(request, interrupted))
+            .collect()
+    }
+
     fn process_request_with_usage(
         &self,
         request: &AgentRequest,

@@ -66,6 +66,7 @@ impl ModelProvider for Extractive {
         let query: Value = serde_json::from_str(r.content).unwrap();
         let content = match query["operation"].as_str().unwrap() {
             "compact_records" => compact_records(&query),
+            "reconcile_target" => reconcile_target(&query),
             "select_records" => {
                 let records = query["records"].as_array().unwrap();
                 if records.len() > 1 {
@@ -120,6 +121,28 @@ fn compact_records(query: &Value) -> Value {
         target = "Inspect historical evidence".into();
     }
     json!({"target":target,"records":records,"signal":"done"})
+}
+
+fn reconcile_target(query: &Value) -> Value {
+    let mut target = query["previousTarget"].as_str().unwrap_or("").to_owned();
+    for source in query["sources"].as_array().unwrap() {
+        let report: Value =
+            serde_json::from_str(source["message"]["content"].as_str().unwrap()).unwrap();
+        if let Some(conversation) = report["conversation"].as_array() {
+            for user in conversation {
+                if let Some(text) = user.as_str() {
+                    target = text.to_owned();
+                }
+            }
+        }
+        if target.is_empty() {
+            target = report["summary"]["recordContext"]["target"]
+                .as_str()
+                .unwrap_or("Inspect historical evidence")
+                .to_owned();
+        }
+    }
+    json!({"target":target,"records":[],"signal":"done"})
 }
 
 fn select_records(query: &Value, records: &[Value]) -> Value {

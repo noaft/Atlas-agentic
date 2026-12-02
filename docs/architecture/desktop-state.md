@@ -63,7 +63,8 @@ identity and surface a persistence warning. Blocking work runs on workers; do no
 broaden frontend OS permissions. See [session storage](sessions.md) and
 [live input](live-chat-input.md) for staging, cancellation and queue contracts.
 
-Compaction drafts stay in shared native conversation-owned RAM and are not
+Compaction source-turn drafts and completed out-of-order siblings stay in
+shared native conversation-owned RAM and are not
 sent through frontend state or persisted as chat messages. Stop discards the
 owning conversation's draft only after native request/scope validation. Saved
 conversation deletion clears its draft; restarting the app loses all pending
@@ -126,3 +127,7 @@ drafts. Automatic compaction is opt-in by default. The bundled policy starts at
 a 90% trigger, a 20% compact context budget, a 10% chunk budget, a packing factor
 of 2, an 80% headroom target, up to two selection rounds, up to four continuations,
 and at most 12 jobs per operation.
+
+Compaction Settings expose source-turn token budget and outbound request batch
+size separately. Continue/done belongs to one source turn, not the dispatch
+batch. Source-ordered publication and Target reconciliation remain native work.

@@ -61,6 +61,31 @@ pub struct DeepSeekProvider {
 }
 
 impl DeepSeekProvider {
+    fn summary_response(&self, response: ChatResponse) -> Result<super::SummaryResponse, String> {
+        let usage = response
+            .usage
+            .as_ref()
+            .and_then(|raw| parse_usage(&self.config.model, raw))
+            .map(|mut usage| {
+                usage.source = crate::settings::providers::source_for(
+                    crate::settings::ProviderId::Deepseek,
+                    &self.config.base_url,
+                )
+                .ok();
+                usage
+            });
+        let choice = response
+            .choices
+            .into_iter()
+            .next()
+            .ok_or("Summary returned no choices")?;
+        Ok(super::SummaryResponse {
+            content: choice.message.content,
+            usage,
+            finish_reason: choice.finish_reason.unwrap_or_default(),
+        })
+    }
+
     pub fn new(config: DeepSeekConfig) -> Self {
         Self {
             config,
@@ -149,28 +174,48 @@ impl ModelProvider for DeepSeekProvider {
             super::streaming::JsonOperation::Summary,
             interrupted,
         )?;
-        let usage = response
-            .usage
-            .as_ref()
-            .and_then(|raw| parse_usage(&self.config.model, raw))
-            .map(|mut usage| {
-                usage.source = crate::settings::providers::source_for(
-                    crate::settings::ProviderId::Deepseek,
-                    &self.config.base_url,
-                )
-                .ok();
-                usage
-            });
-        let choice = response
-            .choices
+        self.summary_response(response)
+    }
+    fn summarize_batch_with_control(
+        &self,
+        requests: &[super::SummaryRequest<'_>],
+        interrupted: &dyn Fn() -> bool,
+    ) -> Vec<Result<super::SummaryResponse, String>> {
+        let mut payloads = vec![];
+        let mut results = (0..requests.len()).map(|_| None).collect::<Vec<_>>();
+        for (i, request) in requests.iter().enumerate() {
+            match self.chat_request(&request.as_model_request(), false) {
+                Ok(mut payload) => {
+                    payload.thinking = Some(ThinkingMode { mode: "disabled" });
+                    payloads.push((i, payload));
+                }
+                Err(error) => results[i] = Some(Err(error)),
+            }
+        }
+        let responses: Vec<Result<ChatResponse, String>> =
+            super::streaming::read_json_batch_response(
+                payloads.len(),
+                |client| {
+                    payloads
+                        .iter()
+                        .map(|(_, payload)| {
+                            client
+                                .post(self.chat_url())
+                                .bearer_auth(&self.config.api_key)
+                                .json(payload)
+                        })
+                        .collect()
+                },
+                "DeepSeek",
+                interrupted,
+            );
+        for ((i, _), response) in payloads.into_iter().zip(responses) {
+            results[i] = Some(response.and_then(|r| self.summary_response(r)));
+        }
+        results
             .into_iter()
-            .next()
-            .ok_or("Summary returned no choices")?;
-        Ok(super::SummaryResponse {
-            content: choice.message.content,
-            usage,
-            finish_reason: choice.finish_reason.unwrap_or_default(),
-        })
+            .map(|r| r.expect("one result per summary request"))
+            .collect()
     }
 
     fn validate_images(&self, images: &[ImageData]) -> Result<(), String> {

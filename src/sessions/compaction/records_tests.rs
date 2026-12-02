@@ -5,9 +5,9 @@ use serde_json::json;
 fn generation_signal_applies_final_records_and_runtime_assigns_ids() {
     let mut target = String::new();
     let mut accepted = vec![];
-    let first: RecordBatch = serde_json::from_value(json!({"target":"goal","records":[{"action":"edit","change":"src/a.rs"}],"signal":"continue"})).unwrap();
+    let first: RecordPage = serde_json::from_value(json!({"target":"goal","records":[{"action":"edit","change":"src/a.rs"}],"signal":"continue"})).unwrap();
     assert!(!first.append(&mut target, &mut accepted).unwrap());
-    let last: RecordBatch = serde_json::from_value(json!({"target":"goal updated","records":[{"action":"check","change":"tests fail"}],"signal":"done"})).unwrap();
+    let last: RecordPage = serde_json::from_value(json!({"target":"goal updated","records":[{"action":"check","change":"tests fail"}],"signal":"done"})).unwrap();
     assert!(last.append(&mut target, &mut accepted).unwrap());
     assert_eq!(accepted.len(), 2);
     assert_eq!(target, "goal updated");
@@ -17,7 +17,7 @@ fn generation_signal_applies_final_records_and_runtime_assigns_ids() {
         json!({"target":"goal","records":[{"id":"forged","action":"x","change":"y"}],"signal":"done"}),
         json!({"target":"goal","records":[],"signal":"invalid"}),
     ] {
-        assert!(serde_json::from_value::<RecordBatch>(raw).is_err());
+        assert!(serde_json::from_value::<RecordPage>(raw).is_err());
     }
 }
 
@@ -53,7 +53,7 @@ fn blank_records_and_no_progress_leave_accepted_data_unchanged() {
         json!({"target":"x","records":[{"action":" ","change":"x"}],"signal":"done"}),
         json!({"target":"x","records":[],"signal":"continue"}),
     ] {
-        let batch: RecordBatch = serde_json::from_value(raw).unwrap();
+        let batch: RecordPage = serde_json::from_value(raw).unwrap();
         assert!(batch.append(&mut target, &mut records).is_err());
         assert_eq!(target, "original");
         assert!(records.is_empty());

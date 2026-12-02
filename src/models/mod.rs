@@ -136,6 +136,19 @@ pub trait ModelProvider {
         response
     }
 
+    /// One independently addressed result per request, in input order.
+    /// Adapters may overlap read-only inference; callers own batch admission.
+    fn summarize_batch_with_control(
+        &self,
+        requests: &[SummaryRequest<'_>],
+        interrupted: &dyn Fn() -> bool,
+    ) -> Vec<Result<SummaryResponse, String>> {
+        requests
+            .iter()
+            .map(|request| self.summarize_with_control(request, interrupted))
+            .collect()
+    }
+
     fn complete(&self, request: &ModelRequest) -> Result<String, String>;
 
     fn stream_with_usage(

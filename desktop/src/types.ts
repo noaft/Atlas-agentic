@@ -277,6 +277,7 @@ export interface CompactionPolicy {
   headroom_percent: number;
   selection_rounds: number;
   max_continuations: number;
+  request_batch_size: number;
   recent_exchanges: number;
   recent_work_units: number;
   leaf_output_tokens: number;

@@ -27,7 +27,7 @@ Architecture contracts below document implemented behavior unless marked otherwi
 | [Delegated agents](architecture/delegated-agents.md) | Definitions, grants, runs, reports, and direct slash commands |
 | [Model providers](architecture/model-providers.md) | Adapters, profiles, discovery, source identity, capacity, and usage |
 | [Event compaction design](architecture/event-compaction.md) | Approved event-based compaction design; implementation status is recorded in the owning runtime contracts |
-| [Record generation](architecture/record-generation.md) | Fixed-batch output continuation, completion signal, bounded repairs and passive RAM drafts |
+| [Record generation](architecture/record-generation.md) | Source turns, outbound request batches, per-turn signals, ordered Target reconciliation and RAM drafts |
 | [Conversations](architecture/conversations.md) | Session-derived history, activity, interrupted context, progress, and repair |
 | [Session journals and logs](architecture/sessions.md) | One JSON file per dated session, completed thinking/tool/answer blocks, context cursors and debug policy |
 | [Desktop state](architecture/desktop-state.md) | Session/workspace ownership, built-in tasks, UI, and IME |

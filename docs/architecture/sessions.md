@@ -112,13 +112,14 @@ derived nodes replace. When selection drops a record from model context, the
 checkpoint continues to cover the underlying source items. The raw transcript
 remains available for inspection. Loading a checkpoint never regenerates it.
 
-Incomplete record-generation batches are passive backend-owned RAM state,
+Incomplete record-generation source turns and completed later siblings are
+passive backend-owned RAM state,
 shared by clones of the owning ConversationStore/SessionStore. They are not
 session events, checkpoints, history messages or diagnostics, and survive no
 process restart. A short cache lease moves the draft into an operation; no cache
 or journal mutex is held across provider calls. Eviction invalidates that lease
-so an older worker cannot restore removed data. Only a complete batch, including
-records in its final `done` response, becomes replacement coverage through the
+so an older worker cannot restore removed data. Only a contiguous completed source-turn prefix, including
+records in every final `done` response, becomes replacement coverage through the
 existing atomic checkpoint path. See [record generation](record-generation.md).
 
 Each publication uses an atomic session replacement. On reopen, Atlas checks the

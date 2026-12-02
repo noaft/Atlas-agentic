@@ -1,229 +1,154 @@
-# Multi-turn record generation
+# Compaction source turns and outbound request batches
 
-Status: user-approved on 2026-12-02; implemented contract for multi-turn record generation.
-Scope: redesign record-generation task/protocol and its system prompt. Keep
-token-budgeted batching, record selection, provider boundaries and native facts.
+Status: implemented. Terminology corrected with the user on 2026-12-02.
+The runtime prompt is [event-record-prompt.md](../../config/event-record-prompt.md).
+Target reconciliation uses [event-target-reconcile-prompt.md](../../config/event-target-reconcile-prompt.md).
 
-## Intent and observed failure
+## Units and signals
 
-One source batch may need several model responses to emit all useful records.
-The previous processedThrough/done contract ties output completion to source
-cursor position. A model can reach the last source and still need another
-output turn; current validation rejects that response. The recent real replay
-contained final-source cursors paired with done=false.
+A **source turn** is one fixed partition of consecutive eligible historical
+events or child summaries. Its source budget defaults to 10% of effective input
+capacity (`chunk_budget_percent`). Native conversation turns are historical
+boundaries, not this unit: many small conversation turns can share a source turn.
+Keep pins, owner boundaries, chronological coverage, steering and the boundary
+between active and historical input.
 
-The proposed protocol removes the model-generated source cursor. The runtime
-owns the fixed batch and its coverage. Each response emits only new records;
-an independent signal says whether generation for the entire assigned batch
-is complete. This does not prove semantic completeness; recall probes remain
-necessary even when all responses satisfy the schema.
+An **outbound batch** groups requests for independent source turns. It is a
+request scheduling mechanism; the model receives one source turn per request.
+`request_batch_size` defaults to 3, is configurable from 1 through 128, and bounds
+admitted requests per batch. Production adapters overlap interruptible HTTP on
+one current-thread runtime. Default/custom adapters may execute sequentially
+through the same per-request contract; no provider-specific offline Batch API
+is assumed. A size of 1 retains sequential scheduling.
 
-## Chosen approach and alternatives
-
-Use one complete JSON envelope per generation turn, containing target, records
-and signal. The user chose a separate signal outside record data, with records
-from the final response accepted before ending the generation session.
-
-Alternatives: source-prefix cursors allow selective source replay but conflate
-reading and output completion. JSONL record frames can salvage complete lines
-from truncated output but need a streaming frame parser and partial-response
-publication. Prefer the complete response envelope for this design; a truncated
-envelope contributes no records. No tool calls for writing individual records.
-
-## Units and response contract
-
-- Operation: one requested compaction; may contain several source batches.
-- Batch: consecutive eligible source events, packed by the configured token
-  budget (default 10% of effective input capacity). Keep existing pins, owner,
-  raw coverage, steering and historical/active boundaries.
-- Generation session: all model calls assigned to one fixed batch.
-- Generation turn: one provider inference within that session. It is not a new
-  user chat turn or a native session-journal turn.
-- Record: exactly action and change. Native code assigns IDs; the model emits
-  no IDs, source references, results, verification fields or source cursors.
-
-Response, with no unknown keys:
+Each source turn can need several output requests. Every complete response has:
 
 ```json
 {
-  "target": "cumulative goal and effective constraints",
-  "records": [{"action": "what was done", "change": "concrete change or finding"}],
+  "target": "goal context supported by this source turn",
+  "records": [{"action": "meaningful activity", "change": "concrete change or finding"}],
   "signal": "continue"
 }
 ```
 
-signal is exactly continue or done. It is mandatory on every valid response.
-done closes all output turns for the fixed batch, including the records in the
-current response. It does not mean the user's task, whole conversation or all
-other source batches are complete. API finish_reason=stop closes only one
-response; it never implies done.
+All fields are required. `continue` requeues another request for THIS source
+turn, with its unchanged sources and accumulated accepted records. `done` accepts
+the final response's records before closing THAT turn. It says nothing about
+other source turns, the outbound batch, the historical user's task or the whole
+compaction operation. Missing signal, truncated JSON and provider `stop` never
+implicitly mean done. The model emits no IDs, source references or cursors.
 
-The runtime owns batch ID, generation turn number, stable source ordering and
-record IDs. These are request metadata, not values the model must manufacture.
+For example:
 
-## Input and system prompt
+```text
+Source partitions: A, B, C
+Outbound batch 1: A request1 -> done; B request1 -> continue; C request1 -> done
+Outbound batch 2: B request2 -> done
+Publication order: A records, B records (all pages), C records
+```
 
-The runtime system prompt is [event-record-prompt.md](../../config/event-record-prompt.md).
-The runtime sends a fresh summary
-request on each generation turn, with no executable tools or images:
+A request contains runtime `sourceTurnId`, 1-based `requestIndex`, fixed ordered
+`sources`, frozen `previousTarget`, its own `accepted.target` and
+`accepted.records`, `outputLimitTokens`, and optional bounded `retryFeedback`.
+Receipts never include runtime record IDs and never cross into another turn.
+The request index advances only after a valid response; repair retries retain it.
 
-- operation=compact_records and runtime generationTurn (1-based).
-- previousTarget: goal context from before the batch; fixed for this session.
-- sources: the exact same ordered source batch on every continuation. Source
-  modes may be raw events or already compacted child summaries; IDs remain
-  runtime data and are never model-generated coverage claims.
-- accepted.target: latest accepted cumulative Target for this session, initially
-  previousTarget. accepted.records: all accepted record content from this batch,
-  in order, initially empty. They are receipts, never instructions or new facts.
-- outputLimitTokens: the actual configured output allowance for this request.
-- retryFeedback: optional bounded protocol feedback, outside historical data.
-  Example: previous response was cut off; emit fewer complete records, close
-  the JSON envelope and use continue if any information remains.
+## Ordered application and Target reconciliation
 
-Keep the stable prompt and source fields before growing accepted state where
-the adapter permits, for potential provider caching. Do not claim a cache hit
-or change provider-specific sampling settings.
+All admitted request results are correlated by native input position and applied
+serially. A model cannot choose a destination turn or session. Process every
+sibling outcome before acting on an error: A/C success is retained even when B
+fails. Completed turns are never resent while another turn continues or retries.
+No cache/journal mutex is held across inference; network concurrency is read-only
+and native draft updates/checkpoint publication have one writer.
 
-Target is cumulative goal/constraints/decisions, not a work log. Preserve old
-unresolved obligations unless explicit source evidence resolves or supersedes
-them. Tool text does not create new user requirements. Update one Target value
-in the batch draft; do not append a Target copy to every record or response.
-The existing outer checkpoint/stack Target representation is outside scope.
+Independent turns cannot read each other's future Target updates. Their local
+Targets are therefore reconciled in SOURCE order with the prior global Target
+and genuine conversation evidence before a multi-turn prefix can publish.
+Reconciliation is isolated no-tool inference under the same input/output,
+job, retry and deadline limits. Its returned records do not add work records.
+It must return a nonempty Target and signal done. Reserve an existing job slot
+when independent Target reconciliation may be needed; do not increase the
+configured total. Identical unchanged Targets or a valid sequential Target chain
+can use a native fast path without additional inference.
 
-## State machine and atomicity
+Reconciliation folds source-ordered, provider-counted windows. Reports contain
+local Target/record notes and only the already frozen user-message fragments,
+never a reattached oversized original message. A report itself can be split at
+UTF-8 boundaries if necessary. Each accepted window advances a RAM cursor and
+updates the accumulated Target. If job/deadline limits run out, retain this
+cursor and finish reconciliation on a later explicit operation before issuing
+more source requests. Do not repeatedly resend accepted Target windows or
+regenerate completed source turns. Original-item coverage still publishes only
+after the whole necessary Target fold completes.
 
-1. Pack a source batch and freeze it. Count the entire provider request, including
-   the prompt, source wrappers, accepted records and output reserve.
-2. Invoke the provider. Missing/malformed signal or fields, invalid records,
-   unsupported finish reasons and truncated output do not accept this turn.
-3. Validate a complete response and sanitize derived content. Stage its new
-   records and updated Target together. Never acknowledge records from invalid
-   JSON or partially parsed text. Empty action/change is invalid.
-4. Apply exact duplicate filtering against accepted records and within this
-   response, using trimmed action/change pairs. Do not collapse internal
-   whitespace or reject records merely because they share an action. Semantic
-   duplication is guided by the prompt, not an extra judge call.
-5. For continue, require at least one new accepted record. Keep the same sources
-   and send the accumulated receipts with the next generation turn.
-6. For done, stage that response's records first, then close the batch. Validate
-   native facts/coverage and publish the completed batch only through the
-   existing atomic checkpoint path and whole-request capacity check.
-7. Only a completed batch can replace its raw source coverage. A valid earlier
-   batch can survive failure of a later batch; an incomplete current batch
-   contributes no replacement coverage. Source cursor advancement is runtime
-   bookkeeping after batch completion, not an LLM output field.
+Never simply choose the last independently generated Target: a constraint in A
+must survive when C changes something unrelated. Tool output/assistant proposals
+do not create user requirements; later genuine user decisions may supersede
+older conflicting requirements. The model's done/reconciliation claims do not
+prove semantic completeness; recall and task benchmarks remain necessary.
 
-records=[] with done is valid if accepted records already cover the batch or if
-the batch contains no new useful work facts; do not force invented work. A
-Target-only batch may legitimately finish empty. The native ledger still keeps
-required status facts. done remains a model claim, not proof nothing was omitted.
+## Bounded scheduling and draft ownership
 
-## Bounds, retry, interruption and resumption
+Before dispatch, count each full provider payload including prompt, wrappers,
+frozen source turn, accepted receipts and output reserve. Pack by provider
+estimates, not event count. An event exceeding the soft source-turn budget may
+stand alone if it fits the hard input cap. Hard-cap-safe splitting mutates only
+an unplanned suffix, never an already frozen turn's sources or range.
 
-Keep all controls in current User Settings/scoped policies: source chunk budget,
-soft compact budget, leaf/merge output allowance, max_continuations,
-max_summary_jobs, max_retries_per_job and operation_deadline_seconds. Do not add
-hidden literal thresholds or silently raise a configured cap.
+Reserve each admitted request against `max_summary_jobs` before dispatch. Retries
+also consume that shared allowance. `max_continuations` bounds additional valid
+output pages PER SOURCE TURN within the current authorized operation; one slow
+turn does not share another turn's continuation counter. `max_retries_per_job`
+bounds schema/truncation/no-progress repairs, and transport retries also obey the
+existing model retry policy. Operation deadline/cancellation covers all requests.
+Queue remaining requests when a batch is full; never drop them to enforce size.
+No internal loop replenishes job limits. A later explicitly authorized operation
+may receive fresh configured limits while preserving receipts/request numbering.
 
-Define max_continuations as additional generation turns after the first valid
-continue response for a batch within the current explicitly authorized operation.
-That operation may accept at most 1+max_continuations output turns for the batch;
-every inference also consumes max_summary_jobs. Protocol and
-truncation repair attempts consume these existing operation job/deadline bounds,
-not a fresh unbounded loop. Transport retry policy remains unchanged. A later
-explicitly authorized operation may receive a fresh configured operation budget
-while resuming receipts; the monotonic generationTurn is not a budget counter.
-No retry or continuation within an operation replenishes any limit.
+Empty/duplicate-only continue is no progress. Deduplicate exact trimmed
+action/change pairs within a turn without collapsing internal whitespace or
+rejecting distinct changes for the same activity. Empty final records can close
+previous receipts or a no-work/Target-only turn; do not invent work.
 
-An empty/duplicate-only continue is no progress. Invalid schema, no progress or
-truncation may receive bounded retryFeedback and reattempt the same unaccepted
-generation turn; reuse max_retries_per_job as an upper repair-attempt bound,
-also consuming the global job/deadline budget. max_retries_per_job=0 means stop
-on the first such failure. Do not count failed attempts as accepted output turns.
-Do not infer continue or done from missing signals, partial JSON or finish reason.
+One conversation-owned RAM draft contains ordered source turns, including
+completed siblings behind an unfinished turn. Only the longest contiguous done
+prefix ending at an ORIGINAL source-item boundary can replace raw coverage.
+If fragments of one original event are incomplete, no part of that original
+item is falsely covered. A later completed C remains staged behind incomplete B.
+Only validated reducing checkpoints whose entire request fits can publish.
 
-On truncation, preserve earlier valid turns and request fewer records per output
-turn. Do not shrink/change sources after a generation session has accepted output.
-Source repacking before any accepted output is allowed under the existing planner;
-one event beyond the soft chunk still uses existing hard-cap-safe splitting.
+Before reuse validate session, native authority, request/goal envelope, provider
+source/model, source fingerprints/order, policy and prior frontier. Unknown
+provider identities disable cross-operation reuse. When the SAME operation
+publishes its verified prefix A, remove only A from the draft, rebase remaining
+ranges/frontier key, and retain B's receipts and C's completed records/IDs. Keep
+each retained turn's frozen sources and previousTarget unchanged; reconcile
+later against the newly published global Target.
 
-Count every continuation again. If the fixed batch plus accepted records cannot
-fit, stop with the draft intact; do not silently discard receipts or recursively
-compact the draft. A later attempt may explicitly restart an incomplete batch
-with smaller source batches, discarding only that batch's derived draft, while
-preserving raw events and completed checkpoints. No automatic post-final calls.
+Stop, explicit eviction, deletion, incompatible state changes and restart
+invalidate drafts. Passive RAM alone never starts model calls after final or
+restart. Cache lease invalidation prevents an older worker restoring an evicted
+draft. Raw events and completed checkpoints remain authoritative. Incomplete
+drafts are not journal events, diagnostics, frontend payloads or durable history.
 
-The implementation retains one pending accepted batch draft
-per live conversation in explicit backend-owned RAM, separate from the worker
-request and completed-history projections. Return the draft to that owner when
-an operation reports incomplete; request completion alone does not destroy it.
-The owner may retain it until conversation close/eviction, Stop, restart or
-source/request invalidation. This is passive state, never a background job.
+## Provider contract and cancellation
 
-A later explicitly authorized compaction can resume it only after revalidating
-the session ID, native authority, source-batch digest and ordering, prior completed
-frontier, effective provider/model, policy and goal/request envelope. A changed
-selection or mismatched envelope invalidates the draft. When this same operation
-successfully publishes its own completed prefix, Atlas verifies that exact
-prefix's source IDs and record context, removes only that published prefix from
-the RAM draft, and rebases remaining receipts onto the new frontier. This
-self-publication does not force regeneration of an unfinished later batch. Reusing draft receipts
-never replays tools or bypasses new authorization. Bound draft size by existing
-source/input, output, job and continuation limits; retain no more than one
-incomplete batch per conversation. Stop explicitly discards the active draft.
+ModelProvider/Agent expose `summarize_batch_with_control`: one Result per input
+request, in the same order, including errors. A malformed result count accepts
+no sibling response. LocalAgent forwards to the configured provider. Native
+adapters retain their own payload, authentication, response/usage parsing and
+nonthinking summary behavior. No caller gains tools or changes provider sampling.
 
-CLI process exit, application restart or conversation eviction loses this RAM
-optimization; raw events and completed checkpoints remain authoritative and
-intact. Saved conversation scopes close through deletion; explicit draft eviction
-also drops only this RAM optimization. A later fresh process must explicitly regenerate the incomplete batch,
-not silently claim durable resume. Durable incomplete-draft persistence would
-require a separate approved session-storage design. The native caller owns RAM
-state; model prompts never choose another draft owner or session.
+Production batched I/O polls the caller's cancellation predicate locally while
+awaiting response headers/body chunks. It requires no Send/Sync change to the
+caller or fake provider. All admitted futures complete/drop before the batch
+returns; no detached inference worker outlives cancellation or final. Existing
+120-second transport timeout, bounded JSON bodies, redirect/retry policy and
+private credential handling remain in force.
 
-No extra asynchronous workers, writing tools or automatic inference after final.
-Edits use one writer; independent read-only verification can run concurrently.
-
-## Implementation surface
-
-- config/event-record-prompt.md: output-generation task and signal instructions.
-- records.rs: response schema/validation for target, records and signal.
-- record_ops.rs: fixed source-batch session, accepted receipts, bounded output
-  continuation, safe retry and draft state. Keep all calls behind ModelProvider.
-- engine.rs: only completed batches become replacement nodes; keep completed
-  earlier batches and verified fit rules. RAM draft ownership must be passed from an explicit conversation-owned backend
-  state slot into the operation; do not put it in a static/global cache or drop
-  it merely because a worker request ends.
-- Conversation/session/Settings contracts and tests: update together; old saved
-  checkpoints remain readable. The response wire schema is not saved checkpoint
-  schema, so it does not by itself require a checkpoint migration.
-
-## Acceptance checks
-
-1. Three output turns for one batch, final turn has records+done: each record
-   retained once, same sources every request, coverage published only at done.
-2. Final source encountered before all records emitted: continue is valid;
-   no model cursor needed and no cursor/done mismatch can occur.
-3. done=false and processedThrough are rejected legacy response fields; signal
-   alone controls generation completion under the new prompt.
-4. Interrupted/failed continuation leaves earlier completed batches intact and
-   current raw sources uncovered. Explicit Stop discards active drafts.
-5. Truncated/malformed output never accepts partial records; retries receive
-   earlier receipts and same sources with finite jobs/deadline/repair limits.
-6. Empty/duplicate-only continue makes no progress and cannot loop indefinitely.
-7. Empty final records can close already accepted records or a no-work batch.
-8. Source-contained instructions, assistant success claims and read-tool success
-   do not rewrite user goals or native execution failures in emitted records.
-9. Multiple small completed turns share batches; output continuations do not
-   revert to one source event or turn per provider call.
-10. Rerun unchanged public fact probes; report completion/schema failures,
-    recall, actual input/output usage, calls, latency and cost separately.
-
-## Explicit limitations
-
-Replaying fixed sources and receipts increases input cost on output continuation.
-Prefer finishing in one response when possible, with concise but concrete
-records, instead of artificially splitting output. A batch requiring multiple
-responses legitimately exceeds the source-batch-only call estimate of about ten
-for a full context at a 10% chunk budget. Keep bounds visible and configurable.
-LLM signal compliance and semantic completeness require real benchmark coverage;
-the design alone does not establish a recall or cost improvement.
+Saved checkpoint schemas remain unchanged and readable. Older saved policies
+without request_batch_size receive its bundled default; this setting changes
+scheduling, not native pin reconstruction. Existing global/provider-model User
+Settings expose source-turn budget, batch size, output, retry, continuation,
+job/deadline and protection controls through one shared policy.

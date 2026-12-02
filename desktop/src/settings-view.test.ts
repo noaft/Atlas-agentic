@@ -627,7 +627,7 @@ test("compaction settings save global and scoped policies and discard subsequent
     compactionDefaults: {
       auto_enabled: false, trigger_percent: 90, target_percent: 50,
       compact_budget_percent: 20, chunk_budget_percent: 10, packing_factor: 2,
-      headroom_percent: 80, selection_rounds: 2, max_continuations: 4,
+      headroom_percent: 80, selection_rounds: 2, max_continuations: 4, request_batch_size: 3,
       recent_exchanges: 2, recent_work_units: 2, leaf_output_tokens: 1536,
       merge_output_tokens: 2048, max_summary_jobs: 12, max_retries_per_job: 5,
       operation_deadline_seconds: 120, next_input_reserve_tokens: 2048, safety_margin_tokens: 0,
@@ -643,17 +643,24 @@ test("compaction settings save global and scoped policies and discard subsequent
     input!.value = value;
     input!.dispatchEvent(new Event("input", {bubbles: true}));
   };
+  const editBatch = (value: string) => {
+    const input = root.querySelector<HTMLInputElement>('[data-compaction-field="request_batch_size"]')!;
+    expect(input).toBeTruthy();input.value=value;input.dispatchEvent(new Event("input", {bubbles:true}));
+  };
   render();
+  editBatch("2");
   editTrigger("92");
   const scope = root.querySelector<HTMLSelectElement>("[data-compaction-scope]")!;
   scope.value = "model";
   scope.dispatchEvent(new Event("change", {bubbles: true}));
   editTrigger("94");
+  editBatch("4");
   expect(store.hasSettingsChanges()).toBe(true);
   await store.saveSettings({stayInSettings: true});
   expect(saves[0].compaction?.global?.policy?.trigger_percent).toBe(92);
+  expect(saves[0].compaction?.global?.policy?.request_batch_size).toBe(2);
   expect(saves[0].compaction?.models[0]).toMatchObject({
-    sourceId: "source-a", model: "deepseek-flash", policy: {trigger_percent: 94},
+    sourceId: "source-a", model: "deepseek-flash", policy: {trigger_percent: 94, request_batch_size: 4},
   });
   render();
   editTrigger("100");

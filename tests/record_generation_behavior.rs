@@ -111,7 +111,7 @@ fn runtime_with_eviction(
     )>,
     chunk: usize,
 ) -> Runtime {
-    let def = LocalAgentDefinition::from_toml(&format!("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent={chunk}\nmax_retries_per_job={retries}\nmax_summary_jobs={jobs}")).unwrap();
+    let def = LocalAgentDefinition::from_toml(&format!("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent={chunk}\nrequest_batch_size=1\nmax_retries_per_job={retries}\nmax_summary_jobs={jobs}")).unwrap();
     Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(Pages {
@@ -129,7 +129,7 @@ fn runtime_with_eviction(
     ))]))
 }
 #[test]
-fn fixed_batch_continues_and_accepts_final_records_before_done() {
+fn source_turn_continues_and_accepts_final_records_before_done() {
     let (_dir, store, runtime, seen, id) = fixture(
         vec![
             page(Some("Changed auth.rs"), "continue"),
@@ -145,7 +145,7 @@ fn fixed_batch_continues_and_accepts_final_records_before_done() {
     assert_eq!(calls.len(), 3);
     for (i, call) in calls.iter().enumerate() {
         assert_eq!(call["sources"], calls[0]["sources"]);
-        assert_eq!(call["generationTurn"], i + 1);
+        assert_eq!(call["requestIndex"], i + 1);
         assert_eq!(call["accepted"]["records"].as_array().unwrap().len(), i);
         assert!(call["accepted"]["records"]
             .as_array()
@@ -187,7 +187,7 @@ fn truncated_continuation_retries_same_sources_and_receipts() {
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1]["sources"], calls[2]["sources"]);
     assert_eq!(calls[1]["accepted"], calls[2]["accepted"]);
-    assert_eq!(calls[1]["generationTurn"], calls[2]["generationTurn"]);
+    assert_eq!(calls[1]["requestIndex"], calls[2]["requestIndex"]);
     assert!(calls[2]["retryFeedback"].is_string());
     assert_eq!(
         store.compaction_view(&id).unwrap().roots[0]
@@ -243,7 +243,7 @@ fn empty_done_closes_previously_accepted_records() {
 }
 
 #[test]
-fn incomplete_batch_resumes_from_conversation_owned_ram_on_explicit_request() {
+fn incomplete_source_turn_resumes_from_conversation_owned_ram_on_explicit_request() {
     let (_dir, store, _, seen, id) = fixture(vec![], 0);
     let runtime = runtime_for(
         vec![
@@ -267,7 +267,7 @@ fn incomplete_batch_resumes_from_conversation_owned_ram_on_explicit_request() {
         .unwrap();
     let calls = seen.borrow();
     assert_eq!(calls.len(), 3);
-    assert_eq!(calls[2]["generationTurn"], 3);
+    assert_eq!(calls[2]["requestIndex"], 3);
     assert_eq!(calls[2]["accepted"]["records"].as_array().unwrap().len(), 2);
     assert_eq!(
         store.compaction_view(&id).unwrap().roots[0]
@@ -340,7 +340,7 @@ fn stop_provider_change_or_restart_invalidates_pending_receipts() {
         ConversationService::new(&next, &resumed, 40)
             .compact_depth_cancellable(&id, CompactionDepth::Deep, &mut |_| {}, None)
             .unwrap();
-        assert_eq!(seen.borrow()[2]["generationTurn"], 1, "{reason}");
+        assert_eq!(seen.borrow()[2]["requestIndex"], 1, "{reason}");
         assert_eq!(
             seen.borrow()[2]["accepted"]["records"],
             json!([]),
@@ -377,7 +377,7 @@ fn eviction_during_generation_cannot_resurrect_an_incomplete_draft() {
     ConversationService::new(&next, &store, 40)
         .compact_depth_cancellable(&id, CompactionDepth::Deep, &mut |_| {}, None)
         .unwrap();
-    assert_eq!(seen.borrow()[2]["generationTurn"], 1);
+    assert_eq!(seen.borrow()[2]["requestIndex"], 1);
     assert_eq!(seen.borrow()[2]["accepted"]["records"], json!([]));
 }
 #[test]
@@ -414,7 +414,7 @@ fn records_on_done_are_deduplicated_without_losing_distinct_changes() {
 }
 
 #[test]
-fn publishing_completed_prefix_preserves_later_batch_receipts() {
+fn publishing_completed_prefix_preserves_later_source_turn_receipts() {
     let (_dir, store, _, seen, id) = fixture(vec![], 0);
     let runtime = runtime_with_eviction(
         vec![
@@ -441,7 +441,7 @@ fn publishing_completed_prefix_preserves_later_batch_receipts() {
     let calls = seen.borrow();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[1]["sources"], calls[2]["sources"]);
-    assert_eq!(calls[2]["generationTurn"], 2);
+    assert_eq!(calls[2]["requestIndex"], 2);
     assert_eq!(calls[2]["accepted"]["records"].as_array().unwrap().len(), 1);
     let view = store.compaction_view(&id).unwrap();
     assert_eq!(

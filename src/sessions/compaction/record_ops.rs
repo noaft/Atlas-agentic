@@ -96,6 +96,96 @@ impl Calls<'_, '_> {
         }
         Err("Summary retry budget exhausted".into())
     }
+    pub(super) fn call_batch(
+        &mut self,
+        prompt: &str,
+        payloads: &[Value],
+    ) -> Vec<Result<Option<Value>, String>> {
+        let mut results = (0..payloads.len()).map(|_| None).collect::<Vec<_>>();
+        let mut admitted = vec![];
+        for (i, payload) in payloads.iter().enumerate() {
+            let check = if (self.stop)() {
+                Err("Compaction interrupted or deadline reached".into())
+            } else if *self.used >= self.op.policy.max_summary_jobs {
+                Err("Compaction job budget exhausted".into())
+            } else {
+                self.count(prompt, payload).and_then(|n| {
+                    if n < self.input_budget {
+                        Ok(())
+                    } else {
+                        Err("Summary source exceeds model capacity".into())
+                    }
+                })
+            };
+            match check {
+                Ok(()) => {
+                    *self.used += 1;
+                    admitted.push((i, payload.to_string()));
+                }
+                Err(e) => results[i] = Some(Err(e)),
+            }
+        }
+        if admitted.is_empty() {
+            return results
+                .into_iter()
+                .map(|r| r.expect("every unadmitted request has an error"))
+                .collect();
+        }
+        let requests = admitted
+            .iter()
+            .map(|(_, content)| SummaryRequest {
+                system_prompt: prompt,
+                content,
+                max_output_tokens: self.max,
+            })
+            .collect::<Vec<_>>();
+        let replies = self
+            .op
+            .agent
+            .summarize_batch_with_control(&requests, self.stop);
+        if replies.len() != admitted.len() {
+            for (i, _) in admitted {
+                self.usage.push(None);
+                results[i] = Some(Err(
+                    "Provider returned an invalid summary batch length".into()
+                ));
+            }
+        } else {
+            for ((i, _), reply) in admitted.into_iter().zip(replies) {
+                results[i] = Some(match reply {
+                    Err(e) => {
+                        self.usage.push(None);
+                        Err(e)
+                    }
+                    Ok(reply) => {
+                        let output = reply.usage.as_ref().map(|u| u.output_tokens);
+                        self.usage.push(reply.usage);
+                        if (self.stop)() {
+                            Err("Compaction interrupted or deadline reached".into())
+                        } else if reply.finish_reason == "length" {
+                            Ok(None)
+                        } else if reply.finish_reason != "stop"
+                            || output.is_some_and(|n| n > self.max)
+                        {
+                            Err("Summary generation did not finish within its allowance".into())
+                        } else {
+                            serde_json::from_str::<Value>(&reply.content)
+                                .map(|mut raw| {
+                                    SessionJournal::sanitize_derived(&mut raw);
+                                    Some(raw)
+                                })
+                                .map_err(|_| "Invalid structured summary JSON".into())
+                        }
+                    }
+                });
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("one outcome per requested source turn"))
+            .collect()
+    }
+
     pub fn summarize(
         &mut self,
         src: &[Item],

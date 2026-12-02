@@ -383,6 +383,48 @@ impl ModelProvider for NativeProvider {
             finish_reason: result.finish,
         })
     }
+    fn summarize_batch_with_control(
+        &self,
+        requests: &[SummaryRequest<'_>],
+        interrupted: &dyn Fn() -> bool,
+    ) -> Vec<Result<SummaryResponse, String>> {
+        let mut bodies = vec![];
+        let mut results = (0..requests.len()).map(|_| None).collect::<Vec<_>>();
+        for (i, request) in requests.iter().enumerate() {
+            match self.payload(&request.as_model_request(), false) {
+                Ok(body) => bodies.push((i, body)),
+                Err(error) => results[i] = Some(Err(error)),
+            }
+        }
+        let responses: Vec<Result<Value, String>> = super::streaming::read_json_batch_response(
+            bodies.len(),
+            |client| {
+                bodies
+                    .iter()
+                    .map(|(_, body)| {
+                        async_auth(client.post(self.endpoint(false)), &self.config).json(body)
+                    })
+                    .collect()
+            },
+            self.config.provider.as_str(),
+            interrupted,
+        );
+        for ((i, _), response) in bodies.into_iter().zip(responses) {
+            results[i] = Some(
+                response
+                    .and_then(|raw| self.parse(&raw))
+                    .map(|r| SummaryResponse {
+                        content: r.text,
+                        usage: r.usage,
+                        finish_reason: r.finish,
+                    }),
+            );
+        }
+        results
+            .into_iter()
+            .map(|r| r.expect("one result per summary request"))
+            .collect()
+    }
     fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
         let models = super::discovery::discover_models(&self.config)?;
         let _ = self.metadata.set(self.selected_metadata(&models));

@@ -1,4 +1,4 @@
-//! Interruptible HTTP inference, with no detached reader or parallel model call.
+//! Interruptible HTTP inference. Outbound summary batches share one local runtime.
 use super::sse::{read_sse, SseEvent};
 use std::{io::Cursor, time::Duration};
 
@@ -104,6 +104,118 @@ pub(super) fn read_json_response<T: serde::de::DeserializeOwned>(
         }
         Ok(response)
     })
+}
+
+/// Poll all admitted summary requests on one thread. No detached task owns the
+/// caller's cancellation predicate, and all requests finish/drop before return.
+pub(super) fn read_json_batch_response<T: serde::de::DeserializeOwned>(
+    count: usize,
+    build: impl FnOnce(reqwest::Client) -> Vec<reqwest::RequestBuilder>,
+    provider: &str,
+    interrupted: &dyn Fn() -> bool,
+) -> Vec<Result<T, String>> {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+    let errors = |error: &str| (0..count).map(|_| Err(error.to_owned())).collect();
+    if count == 0 {
+        return vec![];
+    }
+    if interrupted() {
+        return errors("Summarization interrupted");
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return errors("Could not initialize summary transport");
+    };
+    runtime.block_on(async {
+        let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(120))
+            .build()
+        else {
+            return errors("Could not initialize summary client");
+        };
+        let requests = build(client);
+        if requests.len() != count {
+            return errors("Invalid summary batch request count");
+        }
+        let mut pending = requests
+            .into_iter()
+            .map(|request| {
+                Some(Box::pin(read_summary_request::<T>(
+                    request,
+                    provider,
+                    interrupted,
+                )))
+            })
+            .collect::<Vec<_>>();
+        let mut results = (0..count).map(|_| None).collect::<Vec<_>>();
+        poll_fn(|cx| {
+            for (i, future) in pending.iter_mut().enumerate() {
+                if let Some(active) = future {
+                    if let Poll::Ready(result) = active.as_mut().poll(cx) {
+                        results[i] = Some(result);
+                        *future = None;
+                    }
+                }
+            }
+            if pending.iter().all(Option::is_none) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+        results
+            .into_iter()
+            .map(|r| r.expect("every admitted summary completed"))
+            .collect()
+    })
+}
+async fn read_summary_request<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+    provider: &str,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<T, String> {
+    if interrupted() {
+        return Err("Summarization interrupted".into());
+    }
+    let mut response = tokio::select! {biased;
+        _=cancelled(interrupted)=>return Err("Summarization interrupted".into()),
+        response=request.send()=>response.map_err(|e|super::retry::transport_error(provider,"summary",&e))?,
+    };
+    if !response.status().is_success() {
+        return Err(super::retry::http_error(
+            provider,
+            "summary",
+            response.status(),
+        ));
+    }
+    let mut bytes = vec![];
+    loop {
+        let chunk = tokio::select! {biased;
+            _=cancelled(interrupted)=>return Err("Summarization interrupted".into()),
+            chunk=response.chunk()=>chunk.map_err(|e|super::retry::transport_error(provider,"summary read",&e))?,
+        };
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > MAX_FRAME {
+            return Err(format!(
+                "{provider} summary response exceeds the size limit"
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if interrupted() {
+        return Err("Summarization interrupted".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| format!("{provider} summary response was invalid"))
 }
 
 async fn cancelled(interrupted: &dyn Fn() -> bool) {

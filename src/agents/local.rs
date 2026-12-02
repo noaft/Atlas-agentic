@@ -119,6 +119,23 @@ impl Agent for LocalAgent {
             || self.model.summarize_with_control(request, interrupted),
         )
     }
+    fn summarize_batch_with_control(
+        &self,
+        requests: &[crate::models::SummaryRequest<'_>],
+        interrupted: &dyn Fn() -> bool,
+    ) -> Vec<Result<crate::models::SummaryResponse, String>> {
+        crate::diagnostics::run(
+            "model.summary_batch",
+            serde_json::json!({"model":self.model_name(),"requests":requests.len()}),
+            || {
+                Ok(self
+                    .model
+                    .summarize_batch_with_control(requests, interrupted))
+            },
+        )
+        .unwrap_or_else(|error| (0..requests.len()).map(|_| Err(error.clone())).collect())
+    }
+
     fn process_request_with_usage(
         &self,
         request: &super::AgentRequest,
