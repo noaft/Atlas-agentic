@@ -42,6 +42,7 @@ fn summary_batches_send_independent_requests_before_waiting_and_keep_result_orde
             while clients.len() < 2 && start.elapsed() < Duration::from_secs(5) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();

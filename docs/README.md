@@ -10,6 +10,7 @@ Architecture contracts below document implemented behavior unless marked otherwi
 | --- | --- |
 | [Atlas reference](guides/reference.md) | Detailed user configuration, features, storage, and logs |
 | [Development](guides/development.md) | Toolchains, CI, verification commands, and test isolation |
+| [Compaction evaluation](guides/compaction-evaluation.md) | Manual cost-bounded recall replay and real coding continuations |
 | [Process demo](guides/process-manager-demo.md) | No-key demo and desktop walkthrough |
 | [Windows releases](guides/windows-release.md) | Version tags, packaging, checksums, and publication |
 | [UniKey on WSLg](platforms/wslg-unikey.md) | Reproduction notes and verified workaround |

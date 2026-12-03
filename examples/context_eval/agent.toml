@@ -1,0 +1,15 @@
+name = "context-eval"
+display_name = "Context evaluation"
+model_provider = "deepseek"
+model = "configured-by-evaluation"
+max_tool_calls = 8
+max_protocol_repairs = 2
+system_prompt = """
+Continue the assigned coding task from its recorded state. Distinguish reasoning,
+proposals and completed actions. Inspect current files before changing them;
+preserve established constraints and completed work. Use the granted tools only.
+Run run_checks after edits and report failures honestly. Do not edit verify.py or
+completed.txt. Do not attempt to access credentials, other folders or the network.
+"""
+conversation_title_prompt = "Title"
+# No event_compaction overrides: use the production defaults.

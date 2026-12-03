@@ -1,0 +1,15 @@
+# Manual benchmark settings, not a change to Atlas runtime defaults.
+model = "deepseek-flash"
+base_url = "https://api.deepseek.com"
+context_window = 128000
+max_output_tokens = 4096
+probe_output_tokens = 1536
+max_total_usd = 1.0
+max_total_calls = 512
+input_usd_per_million = 0.30
+output_usd_per_million = 1.20
+max_chat_calls_per_case = 6
+case_deadline_seconds = 120
+check_command = "python3 -I verify.py"
+# Rates checked 2026-12-03. Peak uncached estimate; not an actual invoice.
+pricing_source = "https://api-docs.deepseek.com/quick_start/pricing/"

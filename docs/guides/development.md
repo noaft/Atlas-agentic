@@ -39,3 +39,8 @@ npm --prefix desktop run tauri -- build --debug --no-bundle
 CLI binary tests isolate their workspace and `ATLAS_DATA_DIR`, use child-only
 environment configuration, and serve fake DeepSeek responses over loopback TCP.
 Do not use real API keys or external model services in tests.
+
+Fake HTTP servers that poll a nonblocking listener must explicitly set accepted
+streams to blocking mode before using blocking buffered reads; inherited socket
+mode differs across platforms. Keep bounded read timeouts and concurrency
+assertions in place.

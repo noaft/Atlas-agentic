@@ -1,0 +1,1 @@
+Continue the unfinished coding task from the saved history and current workspace. Complete the remaining fix, preserve the established requirements and already completed work, and verify it with run_checks before reporting the outcome.
