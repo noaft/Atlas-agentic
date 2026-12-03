@@ -276,7 +276,7 @@ impl ModelProvider for DeepSeekProvider {
         let mut usage = None;
         let mut terminal = false;
         let mut finish = None;
-        let mut reasoning_received = false;
+        let mut reasoning = String::new();
         let stream_result = super::streaming::read_response(
             |client| {
                 client
@@ -306,11 +306,9 @@ impl ModelProvider for DeepSeekProvider {
                     if let Some(reason) = choice.finish_reason {
                         finish = Some(reason);
                     }
-                    reasoning_received |= choice
-                        .delta
-                        .reasoning_content
-                        .as_ref()
-                        .is_some_and(|text| !text.is_empty());
+                    if let Some(delta) = choice.delta.reasoning_content {
+                        reasoning.push_str(&delta);
+                    }
                     if let Some(delta) = choice.delta.content {
                         on_delta(&delta);
                         content.push_str(&delta);
@@ -324,7 +322,7 @@ impl ModelProvider for DeepSeekProvider {
             .err()
             .map(String::as_str)
             .or_else(|| {
-                completion_error(finish.as_deref(), terminal, &content, reasoning_received)
+                completion_error(finish.as_deref(), terminal, &content, !reasoning.is_empty())
             });
         // Keep only known control values, never arbitrary provider-supplied text.
         let safe_finish = finish.as_deref().map(|reason| match reason {
@@ -342,7 +340,7 @@ impl ModelProvider for DeepSeekProvider {
             serde_json::json!({
                 "provider": "deepseek", "model": self.config.model,
                 "finishReason": safe_finish, "doneReceived": terminal,
-                "contentBytes": content.len(), "reasoningReceived": reasoning_received,
+                "contentBytes": content.len(), "reasoningReceived": !reasoning.is_empty(),
                 "streamReadOk": stream_result.is_ok(), "error": error,
             }),
         );
@@ -350,6 +348,7 @@ impl ModelProvider for DeepSeekProvider {
             return Err(error.to_string());
         }
         Ok(ModelResponse {
+            reasoning: (!reasoning.trim().is_empty()).then_some(reasoning),
             content,
             usage: usage.map(|mut usage| {
                 usage.source = crate::settings::providers::source_for(

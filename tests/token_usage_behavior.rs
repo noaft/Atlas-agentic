@@ -166,18 +166,22 @@ fn latest_chat_usage_is_persisted_without_summing_tools_or_overwriting_with_titl
     let data = tempfile::tempdir().unwrap();
     let model = UsageModel(RefCell::new(VecDeque::from([
         ModelResponse {
+            reasoning: None,
             content: r#"{"type":"tool_call","tool":"pwd","args":{}}"#.into(),
             usage: Some(usage(120)),
         },
         ModelResponse {
+            reasoning: None,
             content: r#"{"type":"final","content":"done"}"#.into(),
             usage: Some(usage(240)),
         },
         ModelResponse {
+            reasoning: None,
             content: r#"{"type":"final","content":"next"}"#.into(),
             usage: None,
         },
         ModelResponse {
+            reasoning: None,
             content: r#"{"type":"tool_call","tool":"pwd","args":{}}"#.into(),
             usage: Some(usage(360)),
         },

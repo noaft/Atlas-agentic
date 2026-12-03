@@ -686,6 +686,7 @@ fn steering_interrupts_inference_and_restarts_with_the_new_input() {
             );
             delta("new answer");
             Ok(atlas_agentic::models::ModelResponse {
+                reasoning: None,
                 content: "new answer".into(),
                 usage: None,
             })

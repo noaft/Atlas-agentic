@@ -47,6 +47,8 @@ pub struct ModelUsage {
 }
 
 pub struct ModelResponse {
+    /// Provider-returned reasoning text, separate from the executable reply.
+    pub reasoning: Option<String>,
     pub content: String,
     pub usage: Option<ModelUsage>,
 }
@@ -157,6 +159,7 @@ pub trait ModelProvider {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ModelResponse, String> {
         self.stream(request, on_delta).map(|content| ModelResponse {
+            reasoning: None,
             content,
             usage: None,
         })

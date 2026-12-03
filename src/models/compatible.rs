@@ -46,6 +46,9 @@ pub(super) fn response(config: &EffectiveSettings, raw: &Value) -> Result<WireRe
 pub(super) fn event(raw: &Value, state: &mut StreamState) -> Result<(), String> {
     if let Some(choices) = raw["choices"].as_array() {
         if let Some(choice) = choices.first() {
+            if let Some(text) = choice["delta"]["reasoning_content"].as_str() {
+                state.reasoning.push_str(text);
+            }
             if let Some(text) = choice["delta"]["content"].as_str() {
                 state.text.push_str(text);
             }

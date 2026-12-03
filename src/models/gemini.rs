@@ -67,6 +67,14 @@ pub(super) fn response(config: &EffectiveSettings, raw: &Value) -> Result<WireRe
 pub(super) fn event(raw: &Value, state: &mut StreamState) -> Result<(), String> {
     if raw["candidates"].as_array().is_some_and(|v| !v.is_empty()) {
         let choice = candidate(raw)?;
+        state.reasoning.extend(
+            choice["content"]["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["thought"] == true)
+                .filter_map(|p| p["text"].as_str()),
+        );
         state.text.push_str(&text(choice));
         if let Some(reason) = choice["finishReason"].as_str() {
             state.finish = finish(reason);

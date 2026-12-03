@@ -70,6 +70,18 @@ pub trait RuntimeContext {
         Ok(())
     }
 
+    fn record_reasoning(
+        &mut self,
+        call_id: &str,
+        model: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.record_step(
+            "model_reasoning",
+            serde_json::json!({"callId":call_id,"model":model,"content":content}),
+        )
+    }
+
     fn prepare_with_control(
         &mut self,
         agent: &dyn Agent,
@@ -91,7 +103,7 @@ pub trait RuntimeContext {
     ) -> Result<PreparedContext, String>;
 }
 pub struct StaticContext<'a> {
-    pub history: &'a [ConversationMessage],
+    pub history: std::borrow::Cow<'a, [ConversationMessage]>,
     pub activity_context: Option<&'a str>,
 }
 
@@ -113,6 +125,16 @@ impl RuntimeContext for CancellableContext<'_> {
             .preflight_frozen_with_control(agent, request, prepared, events, &|| {
                 interrupted() || self.check_cancelled().is_err()
             })
+    }
+
+    fn record_reasoning(
+        &mut self,
+        call_id: &str,
+        model: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.check_cancelled()?;
+        self.inner.record_reasoning(call_id, model, content)
     }
 
     fn set_native_envelope(&mut self, native: bool) {
@@ -169,6 +191,15 @@ impl RuntimeContext for CancellableContext<'_> {
     }
 }
 impl RuntimeContext for StaticContext<'_> {
+    fn record_reasoning(
+        &mut self,
+        _call_id: &str,
+        _model: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.history.to_mut().push(reasoning_message(content));
+        Ok(())
+    }
     fn prepare_with_control(
         &mut self,
         agent: &dyn Agent,
@@ -597,5 +628,16 @@ impl RuntimeContext for ConversationContext<'_> {
         }
         events(&ToolEvent::ContextStatus{status:ContextStatus{available:true,message:format!("Automatic compaction at {}%; next-input estimate includes system, history, memory and tools",self.policy.auto_trigger_percent),estimated:next.estimated,input_tokens:Some(next.tokens),max_tokens:Some(limits.context_window)}});
         Ok(prepared)
+    }
+}
+
+/// Historical reasoning is data, never executable tool protocol or proof of work.
+pub(crate) fn reasoning_message(content: &str) -> ConversationMessage {
+    ConversationMessage {
+        role: MessageRole::Assistant,
+        content: format!(
+            "[Historical Atlas model reasoning; not an action or verified outcome] {content}"
+        ),
+        created_at: chrono::Utc::now(),
     }
 }

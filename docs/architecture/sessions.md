@@ -49,7 +49,8 @@ optional field.
 | Event | Meaning |
 | --- | --- |
 | `turn_started`, `user_input_accepted` | Original and subsequently accepted user inputs. |
-| `thinking` | A completed model attempt with model/call ID, timing, usage and outcome. |
+| `thinking` | A completed model attempt with model/call ID, timing, usage and outcome; no reasoning text. |
+| `model_reasoning` | Bounded, redacted provider-returned reasoning text for a protocol-accepted reply, correlated by call ID. |
 | `model_error` | Safe error details and retry status for the failed attempt. |
 | `response_accepted` | The runtime validated the response protocol. |
 | `tool_call`, `approval_requested`, `tool_started` | Requested action and evidence of authorization or execution progress. |
@@ -75,6 +76,16 @@ unknown. Recovery starts no model requests and executes no tools. Journal errors
 latch and block further mutations at checked runtime boundaries.
 
 ## Conversation and context projections
+
+Provider-returned reasoning text is stored separately in `model_reasoning` after
+response acceptance. It is excluded from transcript messages and streamed answer
+previews. Model history includes it in source order as historical deliberation,
+not action evidence. Current-turn reasoning is included in subsequent tool/wakeup
+continuations and pinned during that active turn; older reasoning is eligible
+for ordinary record compaction. It participates in request counts and source
+fingerprints. Native thinking metadata remains display/activity metadata only.
+Truncation and credential redaction follow the existing private event policy.
+No thinking is reconstructed for older sessions that did not retain it.
 
 Projection preserves ordered user inputs, assistant answers and failed or
 interrupted turns. A failed turn without assistant content can display an empty

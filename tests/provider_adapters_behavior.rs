@@ -103,6 +103,11 @@ fn fake_sequence_with_status(
             *entry = json!({"sourceId":source.source_id,"limits":entry.clone()});
         }
     }
+    if provider == "deepseek" {
+        settings["deepseek"]["apiKey"] = json!("test-secret");
+        settings["deepseek"]["baseUrl"] = profile["baseUrl"].clone();
+        settings["deepseek"]["model"] = profile["model"].clone();
+    }
     settings["providers"] = json!({provider:profile});
     let settings: AtlasSettings = serde_json::from_value(settings).unwrap();
     let effective = settings.resolve_with(|_| None).unwrap();
@@ -727,5 +732,42 @@ fn native_preflight_bounds_response_bytes_and_does_not_cache_failures() {
         rx.recv().unwrap();
         rx.recv().unwrap();
         server.join().unwrap();
+    }
+}
+
+#[test]
+fn streamed_reasoning_is_carried_separately_from_visible_answer() {
+    for (provider, wire, expected) in [
+        ("openai", concat!(
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Keep the API stable.\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+        ), "Keep the API stable."),
+        ("anthropic", concat!(
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"Keep \"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"the API stable.\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        ), "Keep the API stable."),
+        ("gemini", "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Keep the API stable.\",\"thought\":true},{\"text\":\"answer\"}]},\"finishReason\":\"STOP\"}]}\n\n", "Keep the API stable."),
+        ("deepseek", concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Keep the API stable.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ), "Keep the API stable."),
+        ("openai-compatible", concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Keep the API stable.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ), "Keep the API stable."),
+    ] {
+        let (model, rx, server) = fake(provider, wire, true);
+        let mut visible = String::new();
+        let response = model.stream_with_usage(&request(), &mut |text|visible.push_str(text)).unwrap();
+        assert_eq!(response.content, "answer", "{provider}");
+        assert_eq!(visible, "answer", "{provider}");
+        assert_eq!(response.reasoning.as_deref(), Some(expected), "{provider}");
+        rx.recv().unwrap();server.join().unwrap();
     }
 }

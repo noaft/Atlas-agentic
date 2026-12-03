@@ -294,7 +294,7 @@ impl Ledger {
                         || !legacy
                 }
                 "child_run_finished" if e.data["status"] != "succeeded" => true,
-                "progress" if active => true,
+                "progress" | "model_reasoning" if active => true,
                 "user_input_accepted" => true,
                 _ => {
                     utterance && (active || tail.contains(i.turn.as_str()))

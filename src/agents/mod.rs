@@ -207,6 +207,7 @@ pub trait Agent {
             on_delta,
         )
         .map(|content| crate::models::ModelResponse {
+            reasoning: None,
             content,
             usage: None,
         })

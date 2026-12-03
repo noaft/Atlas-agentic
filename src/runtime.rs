@@ -303,7 +303,7 @@ impl Runtime {
         callbacks: RuntimeAskCallbacks<'_>,
     ) -> Result<String, String> {
         let mut context = context::StaticContext {
-            history,
+            history: history.into(),
             activity_context,
         };
         self.ask_stream_with_managed_context(prompt, &mut context, permission_mode, callbacks)
@@ -648,11 +648,13 @@ impl Runtime {
                 repair_input = None;
                 continue;
             }
-            let (response, response_error) = match response_result {
-                Ok(response) => (response.content, None),
-                Err(error) if agent.is_response_repairable(&error) => {
-                    (std::mem::take(&mut final_stream.response), Some(error))
-                }
+            let (response, reasoning, response_error) = match response_result {
+                Ok(response) => (response.content, response.reasoning, None),
+                Err(error) if agent.is_response_repairable(&error) => (
+                    std::mem::take(&mut final_stream.response),
+                    None,
+                    Some(error),
+                ),
                 Err(error) => {
                     let retryable = agent.is_retryable_error(&error);
                     context.record_step("model_error", serde_json::json!({"callId":call_id,"phase":"inference","error":error,"retryable":retryable,"retryAttempt":model_retries,"exhausted":!retryable || model_retries >= self.model_retry_policy.max_retries}))?;
@@ -717,6 +719,9 @@ impl Runtime {
             context.check_cancelled()?;
             self.execution_scope.check_open()?;
             context.record_step("response_accepted", serde_json::json!({"callId":call_id}))?;
+            if let Some(reasoning) = reasoning.filter(|text| !text.trim().is_empty()) {
+                context.record_reasoning(&call_id, agent.model_name(), &reasoning)?;
+            }
             model_retries = 0;
             protocol_repairs = 0;
             inference_snapshot = None;

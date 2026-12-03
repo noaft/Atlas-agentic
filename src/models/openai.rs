@@ -61,6 +61,11 @@ pub(super) fn event(raw: &Value, state: &mut StreamState) -> Result<(), String> 
         "response.output_text.delta" => state
             .text
             .push_str(raw["delta"].as_str().ok_or("OpenAI invalid text delta")?),
+        "response.reasoning_summary_text.delta" => state.reasoning.push_str(
+            raw["delta"]
+                .as_str()
+                .ok_or("OpenAI invalid reasoning summary delta")?,
+        ),
         "response.completed" => {
             state.raw_usage = raw["response"]["usage"].clone();
             state.finish = finish(&raw["response"]);

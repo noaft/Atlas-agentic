@@ -429,7 +429,7 @@ pub(super) fn source_items(events: &[SessionEvent]) -> Result<Vec<Item>, String>
             "approval_requested" => "/request",
             "tool_started" => "/tool",
             "child_run_started" => "/agentRunId",
-            "assistant" => "/content",
+            "assistant" | "model_reasoning" => "/content",
             "tool_result" => "/success",
             "tool_denied" => "/summary",
             "model_error" => "/error",
@@ -439,6 +439,10 @@ pub(super) fn source_items(events: &[SessionEvent]) -> Result<Vec<Item>, String>
             _ => "/status",
         };
         let body = match e.kind.as_str() {
+            "model_reasoning" => format!(
+                "Prior model reasoning (not an action or verified outcome): {}",
+                text(d, "content")
+            ),
             "progress" => format!(
                 "Atlas progress (not a completed action): {}",
                 text(d, "message")

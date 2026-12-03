@@ -64,6 +64,7 @@ impl ModelProvider for Model {
         .to_string();
         d(&content);
         Ok(ModelResponse {
+            reasoning: None,
             content,
             usage: Some(ModelUsage {
                 source: None,

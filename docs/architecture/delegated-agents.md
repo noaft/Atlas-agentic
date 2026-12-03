@@ -41,6 +41,12 @@ Child tools retain the owning chat's workspace and permission-mode snapshot. Ful
 
 `fork` freezes the parent's effective model context: the root's selected raw history and verified summaries, plus the actual current input after continuation compaction. Root compaction cannot change an existing child snapshot. A child cannot publish a root checkpoint. It does not copy parent system authority or follow subsequent conversation updates. Screenshot attachments are not copied. `task_only` receives its task without parent conversation/history. Neither mode carries private memory from earlier runs.
 
+A child retains its own protocol-accepted provider reasoning text in its local
+context between tool calls, with the same labelled historical-data semantics as
+the root. Its scoped trace carries the originating run ID. This does not mutate
+the parent's frozen snapshot or grant new tools; child limits count the added
+reasoning on the next request.
+
 Known child model limits are checked before each model request, including repair/tool continuations. Independent input-only and output-only maxima constrain the frozen child request separately; their sum never invents a combined context capacity. A snapshot that does not fit fails explicitly; the protected snapshot is never silently truncated or compacted by replaying tools. Unknown capacities remain unknown.
 
 ## Execution and lifecycle

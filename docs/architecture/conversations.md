@@ -38,6 +38,14 @@ requests/results. Include failed/stopped attempts, explicit errors and uncertain
 outcomes. Exclude superseded assistant text, progress previews, timing/usage
 metadata and arbitrary diagnostics from model history.
 
+Protocol-accepted provider reasoning text is retained separately from visible
+answers. Subsequent requests, including continuations of the current turn, receive
+it as labelled historical deliberation. Counts include it and record extraction
+can preserve its decisions/plans without treating them as completed work. It is
+not displayed as a chat message; metadata-only `thinking` events remain excluded.
+Only text returned by the provider is available; hidden/encrypted reasoning state
+is not reconstructed. See [provider contracts](model-providers.md#returned-reasoning-text).
+
 Historical tool evidence is explicitly labelled as data. A recorded start without
 a result means unknown outcome, never that the action did not happen. Model-call
 failure does not invalidate preceding successful tool results. Child run evidence

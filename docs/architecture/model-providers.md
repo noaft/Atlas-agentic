@@ -26,6 +26,26 @@ selection, then the agent supplies a fallback. Provider prefixes `DEEPSEEK`,
 Only compatible endpoints can opt into keyless requests. API keys must not appear
 in settings views, Debug output, provider errors, or conversation artifacts.
 
+## Returned reasoning text
+
+`ModelResponse.reasoning` carries optional provider-returned text separately from
+`content`. DeepSeek and compatible streams collect `reasoning_content`, Anthropic
+collects exposed thinking blocks, Gemini collects text parts marked `thought`,
+and OpenAI collects reasoning-summary text deltas when supplied. Only answer text
+is sent to the visible output callback or parsed as Atlas tool protocol. Do not
+invent reasoning, extract it from answer text, decode opaque provider items, or
+infer support from model names. This does not enable thinking or request new
+provider options; provider-hidden reasoning/encrypted reasoning replay remains
+outside this textual-context feature.
+
+After protocol acceptance, the runtime retains nonblank reasoning for subsequent
+requests. Source projection and normal provider payload builders include this
+labelled historical data in token accounting and compaction. Private session
+storage applies normal bounds/redaction; diagnostics contain no reasoning text.
+Failed, interrupted, steered-away and protocol-invalid replies do not commit
+reasoning. Reasoning-only replies still fail the existing completion checks.
+Summary jobs do not create chat reasoning events or additional requests.
+
 ## Settings and model discovery
 
 Desktop Settings uses separate Models & providers, MCP connections, Skills, Workspace,

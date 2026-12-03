@@ -315,7 +315,7 @@ mod tests {
             created_at: chrono::Utc::now(),
         }];
         let mut inner = StaticContext {
-            history: &history,
+            history: history.as_slice().into(),
             activity_context: None,
         };
         let mut context = crate::sessions::trace::WorkerContext {

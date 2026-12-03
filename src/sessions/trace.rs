@@ -322,6 +322,19 @@ pub(crate) struct WorkerContext<'a> {
     pub trace: Option<&'a Trace>,
 }
 impl RuntimeContext for WorkerContext<'_> {
+    fn record_reasoning(
+        &mut self,
+        call_id: &str,
+        model: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.check_cancelled()?;
+        self.record_step(
+            "model_reasoning",
+            json!({"callId":call_id,"model":model,"content":content}),
+        )?;
+        self.inner.record_reasoning(call_id, model, content)
+    }
     fn check_cancelled(&self) -> Result<(), String> {
         if let Some(trace) = self.trace {
             trace.check()?;
@@ -421,7 +434,7 @@ mod tests {
         let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'").unwrap();
         let agent = LocalAgent::new(definition, Box::new(Model));
         let mut inner = StaticContext {
-            history: &[],
+            history: (&[] as &[crate::conversations::ConversationMessage]).into(),
             activity_context: None,
         };
         let mut context = WorkerContext {

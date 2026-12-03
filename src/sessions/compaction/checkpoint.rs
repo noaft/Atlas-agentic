@@ -448,7 +448,11 @@ impl Frontier {
             }
             let outside_continuation = matches!(
                 item.kind.as_str(),
-                "child_run_started" | "child_run_finished" | "approval_requested" | "tool_started"
+                "child_run_started"
+                    | "child_run_finished"
+                    | "approval_requested"
+                    | "tool_started"
+                    | "model_reasoning"
             );
             if Some(item.turn.as_str()) != exclude || outside_continuation {
                 if item.kind == "tool_result" && previous_raw == Some(item.sequence) {

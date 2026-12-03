@@ -58,6 +58,18 @@ pub(super) fn event(raw: &Value, state: &mut StreamState) -> Result<(), String> 
                 .as_str()
                 .ok_or("Anthropic invalid text delta")?,
         ),
+        "content_block_start" if raw["content_block"]["type"] == "thinking" => {
+            if let Some(text) = raw["content_block"]["thinking"].as_str() {
+                state.reasoning.push_str(text);
+            }
+        }
+        "content_block_delta" if raw["delta"]["type"] == "thinking_delta" => {
+            state.reasoning.push_str(
+                raw["delta"]["thinking"]
+                    .as_str()
+                    .ok_or("Anthropic invalid thinking delta")?,
+            );
+        }
         "message_delta" => {
             if let Some(fields) = raw["usage"].as_object() {
                 if !state.raw_usage.is_object() {

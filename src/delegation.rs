@@ -603,6 +603,16 @@ impl FrozenContext {
     }
 }
 impl RuntimeContext for FrozenContext {
+    fn record_reasoning(
+        &mut self,
+        _call_id: &str,
+        _model: &str,
+        content: &str,
+    ) -> Result<(), String> {
+        self.history
+            .push(crate::runtime::context::reasoning_message(content));
+        Ok(())
+    }
     fn prepare(
         &mut self,
         agent: &dyn crate::agents::Agent,
@@ -1954,6 +1964,31 @@ mod independent_budget_tests {
     fn agent(tokens: u64) -> LocalAgent {
         let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'").unwrap();
         LocalAgent::new(definition, Box::new(Provider(tokens)))
+    }
+    #[test]
+    fn child_reasoning_is_local_context_and_is_counted_on_next_preparation() {
+        let mut context = FrozenContext::empty(500);
+        context
+            .record_reasoning("child-call", "fake", "Preserve caller compatibility")
+            .unwrap();
+        let prepared = context
+            .prepare(
+                &agent(99),
+                ContextPreparationRequest {
+                    input: "child task",
+                    tools: &[],
+                    images: &[],
+                    latest_usage: None,
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(prepared.history.len(), 1);
+        assert!(prepared.history[0]
+            .content
+            .contains("Preserve caller compatibility"));
+        assert_eq!(prepared.max_output_tokens, Some(12));
+        assert!(FrozenContext::empty(500).history.is_empty());
     }
     #[test]
     fn frozen_child_enforces_independent_input_and_output_limits_without_combined_capacity() {

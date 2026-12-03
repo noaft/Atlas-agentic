@@ -24,6 +24,7 @@ pub(crate) struct WireResponse {
     pub finish: String,
 }
 pub(crate) struct StreamState {
+    pub reasoning: String,
     pub text: String,
     pub raw_usage: Value,
     pub finish: String,
@@ -32,6 +33,7 @@ pub(crate) struct StreamState {
 impl Default for StreamState {
     fn default() -> Self {
         Self {
+            reasoning: String::new(),
             text: String::new(),
             raw_usage: json!({}),
             finish: String::new(),
@@ -350,6 +352,7 @@ impl ModelProvider for NativeProvider {
                 super::usage::parse(source, &self.config.model, &state.raw_usage)
             });
         Ok(ModelResponse {
+            reasoning: (!state.reasoning.trim().is_empty()).then_some(state.reasoning),
             content: state.text,
             usage,
         })
