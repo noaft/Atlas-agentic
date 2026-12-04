@@ -223,6 +223,10 @@ pub(super) struct Checkpoint {
     pub policy: super::EventCompactionPolicy,
     pub owner_agent_run_id: Option<String>,
     pub new_nodes: Vec<Node>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_reasoning_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_mask_version: Option<u32>,
     pub node_digests: Vec<String>,
     pub root_node_ids: Vec<String>,
     pub trigger: String,
@@ -249,6 +253,7 @@ pub struct CompactionView {
 pub(crate) struct Frontier {
     pub view: CompactionView,
     nodes: HashMap<String, Node>,
+    pub(super) masked_reasoning_ids: HashSet<String>,
 }
 impl Frontier {
     pub fn load(events: &[SessionEvent], items: &[Item]) -> Self {
@@ -286,10 +291,15 @@ impl Frontier {
                         cp.policy.validate()?;
                     }
                     let active = (cp.trigger == "automatic").then_some(event.turn_id.as_str());
+                    let mut replay_policy = cp.policy.clone();
+                    if cp.thinking_mask_version.is_none() {
+                        // Historical checkpoints predate latest-thinking protection.
+                        replay_policy.mask_thinking_on_compact = false;
+                    }
                     let prefix = super::items(
                         &events[..cp.source_high_watermark as usize],
                         active,
-                        &cp.policy,
+                        &replay_policy,
                     )?;
                     for node in &cp.new_nodes {
                         let start = items
@@ -333,10 +343,11 @@ impl Frontier {
     ) -> Result<(), String> {
         if !matches!(cp.schema_version, 1 | 2)
             || cp.policy_version != 1
+            || cp.thinking_mask_version.is_some_and(|v| v != 1)
             || cp.owner_agent_run_id.is_some()
             || cp.previous_checkpoint_id != self.view.checkpoint_id
             || cp.checkpoint_id.is_empty()
-            || cp.new_nodes.is_empty()
+            || (cp.new_nodes.is_empty() && cp.masked_reasoning_ids.is_empty())
             || !cp
                 .new_nodes
                 .iter()
@@ -352,7 +363,25 @@ impl Frontier {
             .enumerate()
             .map(|(idx, i)| (&i.id, idx))
             .collect();
+        if cp.masked_reasoning_ids.iter().collect::<HashSet<_>>().len()
+            != cp.masked_reasoning_ids.len()
+        {
+            return Err("Duplicate thinking mask coverage".into());
+        }
+        for id in &cp.masked_reasoning_ids {
+            if !cp.policy.mask_thinking_on_compact
+                || cp.thinking_mask_version != Some(1)
+                || cp.schema_version != 2
+                || !src.iter().any(|i| {
+                    &i.id == id && i.kind == "model_reasoning" && i.mask_for_compact && !i.pinned
+                })
+            {
+                return Err("Invalid thinking mask coverage".into());
+            }
+        }
         let mut next = self.clone();
+        next.masked_reasoning_ids
+            .extend(cp.masked_reasoning_ids.iter().cloned());
         let mut roots = next.view.roots.clone();
         for n in &cp.new_nodes {
             let start = *n
@@ -426,7 +455,7 @@ impl Frontier {
         items: &[Item],
         exclude: Option<&str>,
     ) -> (Vec<ConversationMessage>, Vec<String>) {
-        self.render_selected(items, exclude, &Default::default())
+        self.render_selected(items, exclude, &self.masked_reasoning_ids)
     }
     pub(super) fn render_selected(
         &self,
@@ -513,6 +542,8 @@ impl Frontier {
             owner_agent_run_id: None,
             node_digests: nodes.iter().map(digest).collect(),
             new_nodes: nodes,
+            masked_reasoning_ids: vec![],
+            thinking_mask_version: None,
             root_node_ids: vec![],
             trigger: trigger.into(),
             target_reached: false,
@@ -549,6 +580,110 @@ mod tests {
                 content: "reported observation".into(),
             },
         )
+    }
+    #[test]
+    fn thinking_masks_validate_source_kind_latest_cycle_policy_and_read_grants() {
+        let mut old = source(1);
+        old.kind = "model_reasoning".into();
+        old.mask_for_compact = true;
+        let mut latest = source(2);
+        latest.kind = "model_reasoning".into();
+        latest.pinned = true;
+        let ordinary = source(3);
+        let src = vec![old, latest, ordinary];
+        let base = Frontier::default();
+        let mut cp = base.checkpoint(&src, vec![], 3, "mask", "manual", 1000);
+        cp.schema_version = 2;
+        cp.input_after = 100;
+        cp.masked_reasoning_ids = vec![src[0].id.clone()];
+        cp.thinking_mask_version = Some(1);
+        let mut valid = base.clone();
+        valid.apply(&cp, &src, true).unwrap();
+        let (_, grants) = valid.render(&src, None);
+        assert!(!grants.contains(&src[0].id));
+        assert!(grants.contains(&src[1].id));
+        assert!(grants.contains(&src[2].id));
+        for invalid in [
+            vec![src[1].id.clone()],
+            vec![src[2].id.clone()],
+            vec![src[0].id.clone(), src[0].id.clone()],
+            vec!["unknown".into()],
+        ] {
+            let mut bad = cp.clone();
+            bad.masked_reasoning_ids = invalid;
+            assert!(base.clone().apply(&bad, &src, true).is_err());
+        }
+        cp.policy.mask_thinking_on_compact = false;
+        assert!(base.clone().apply(&cp, &src, true).is_err());
+    }
+    #[test]
+    fn legacy_checkpoint_replays_original_pins_when_it_summarized_latest_thinking() {
+        let event = |sequence, kind: &str, data| SessionEvent {
+            version: 1,
+            session_id: ConversationId::new(),
+            turn_id: "t".into(),
+            sequence,
+            timestamp: chrono::Utc::now(),
+            kind: kind.into(),
+            data,
+            truncated: false,
+        };
+        let first = event(
+            1,
+            "model_reasoning",
+            json!({"callId":"old","content":"old reasoning"}),
+        );
+        let mut policy = super::super::EventCompactionPolicy {
+            recent_exchanges: 0,
+            recent_work_units: 0,
+            mask_thinking_on_compact: false,
+            ..Default::default()
+        };
+        let closed = event(2, "turn_finished", json!({"status":"succeeded"}));
+        let prefix = vec![first.clone(), closed.clone()];
+        let src = super::super::items(&prefix, None, &policy).unwrap();
+        assert!(!src[0].pinned);
+        let node = Node::new(
+            &src,
+            &[],
+            StructuredSummary::from_records(
+                super::super::RecordContext {
+                    target: "goal".into(),
+                    records: vec![],
+                },
+                &src,
+            ),
+        )
+        .unwrap();
+        let mut cp =
+            Frontier::default().checkpoint(&src, vec![node.clone()], 2, "old", "manual", 1000);
+        policy.mask_thinking_on_compact = true;
+        cp.policy = policy;
+        cp.schema_version = 2;
+        cp.root_node_ids = vec![node.id.clone()];
+        cp.input_after = 100;
+        let events = vec![
+            first,
+            closed,
+            event(
+                3,
+                "compaction_started",
+                json!({"operationId":"old","trigger":"manual"}),
+            ),
+            event(
+                4,
+                "compaction_checkpoint",
+                serde_json::to_value(cp).unwrap(),
+            ),
+        ];
+        let current = crate::sessions::projection::source_items(&events).unwrap();
+        let loaded = Frontier::load(&events, &current);
+        assert!(
+            loaded.view.warnings.is_empty(),
+            "{:?}",
+            loaded.view.warnings
+        );
+        assert_eq!(loaded.view.roots.len(), 1);
     }
     fn report(id: &str) -> StructuredSummary {
         serde_json::from_value(json!({"intent":[{"text":"historical claim","sources":[id],"evidence":"reported"}],"constraints":[],"decisions":[],"actions":[],"verification":[],"unresolved":[],"remaining":[],"references":[id],"requiredFactIds":[]})).unwrap()

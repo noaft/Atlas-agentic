@@ -1,6 +1,6 @@
 import type { ChatState, CompactionPolicy } from "./types";
 
-type NumericControl = [key: Exclude<keyof CompactionPolicy, "auto_enabled" | "mask_previous_cycles">, label: string, min: number, max: number];
+type NumericControl = [key: Exclude<keyof CompactionPolicy, "auto_enabled" | "mask_thinking_on_compact">, label: string, min: number, max: number];
 
 export const compactionControls: NumericControl[] = [
   ["trigger_percent", "Automatic trigger (%)", 2, 99],
@@ -24,7 +24,7 @@ export const compactionControls: NumericControl[] = [
 ];
 
 export function validCompactionPolicy(policy: CompactionPolicy): boolean {
-  return typeof policy.mask_previous_cycles === "boolean" && policy.target_percent < policy.trigger_percent &&
+  return typeof policy.mask_thinking_on_compact === "boolean" && policy.target_percent < policy.trigger_percent &&
     compactionControls.every(([key, , min, max]) =>
       Number.isSafeInteger(policy[key]) && policy[key] >= min && policy[key] <= max);
 }

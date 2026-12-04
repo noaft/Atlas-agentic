@@ -625,7 +625,7 @@ test("compaction settings save global and scoped policies and discard subsequent
     ...settings, provider: "deepseek", source: {provider: "deepseek", sourceId: "source-a"},
     compaction: {global: null, models: {}},
     compactionDefaults: {
-      auto_enabled: false, mask_previous_cycles: true, trigger_percent: 90, target_percent: 50,
+      auto_enabled: false, mask_thinking_on_compact: true, trigger_percent: 90, target_percent: 50,
       compact_budget_percent: 20, chunk_budget_percent: 10, packing_factor: 2,
       headroom_percent: 80, selection_rounds: 2, max_continuations: 4, request_batch_size: 3,
       recent_exchanges: 2, recent_work_units: 2, leaf_output_tokens: 1536,
@@ -649,7 +649,7 @@ test("compaction settings save global and scoped policies and discard subsequent
   };
   render();
   const editMask = (value: boolean) => {
-    const input = root.querySelector<HTMLInputElement>('[data-compaction-field="mask_previous_cycles"]')!;
+    const input = root.querySelector<HTMLInputElement>('[data-compaction-field="mask_thinking_on_compact"]')!;
     input.checked = value; input.dispatchEvent(new Event("change", {bubbles: true}));
   };
   editMask(false);
@@ -665,9 +665,9 @@ test("compaction settings save global and scoped policies and discard subsequent
   await store.saveSettings({stayInSettings: true});
   expect(saves[0].compaction?.global?.policy?.trigger_percent).toBe(92);
   expect(saves[0].compaction?.global?.policy?.request_batch_size).toBe(2);
-  expect(saves[0].compaction?.global?.policy?.mask_previous_cycles).toBe(false);
+  expect(saves[0].compaction?.global?.policy?.mask_thinking_on_compact).toBe(false);
   expect(saves[0].compaction?.models[0]).toMatchObject({
-    sourceId: "source-a", model: "deepseek-flash", policy: {trigger_percent: 94, request_batch_size: 4, mask_previous_cycles: true},
+    sourceId: "source-a", model: "deepseek-flash", policy: {trigger_percent: 94, request_batch_size: 4, mask_thinking_on_compact: true},
   });
   render();
   editTrigger("100");

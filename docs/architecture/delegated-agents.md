@@ -43,9 +43,9 @@ Child tools retain the owning chat's workspace and permission-mode snapshot. Ful
 
 A child retains its own protocol-accepted provider reasoning text in its local
 context between tool calls, with the same labelled historical-data semantics as
-the root. With latest-cycle masking enabled, only its latest locally accepted
-reasoning remains in that view; the parent snapshot stays frozen. No string-prefix
-heuristic reclassifies ordinary assistant text as thinking. Its scoped trace carries the originating run ID. This does not mutate
+the root. Ordinary child calls retain their local thinking; the frozen parent
+snapshot reflects only already published compaction. Its scoped trace carries
+the originating run ID. This does not mutate
 the parent's frozen snapshot or grant new tools; child limits count the added
 reasoning on the next request.
 

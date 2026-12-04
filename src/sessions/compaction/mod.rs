@@ -28,8 +28,11 @@ pub enum CompactionDepth {
 #[serde(deny_unknown_fields)]
 pub struct EventCompactionPolicy {
     pub auto_enabled: bool,
-    #[serde(default = "default_mask_previous_cycles")]
-    pub mask_previous_cycles: bool,
+    #[serde(
+        default = "default_mask_thinking_on_compact",
+        alias = "mask_previous_cycles"
+    )]
+    pub mask_thinking_on_compact: bool,
     pub trigger_percent: u64,
     pub target_percent: u64,
     #[serde(default = "default_compact_budget_percent")]
@@ -64,9 +67,12 @@ impl Default for EventCompactionPolicy {
 }
 impl EventCompactionPolicy {
     pub(crate) fn with_overrides(overrides: Option<toml::Table>) -> Result<Self, String> {
-        let Some(overrides) = overrides else {
+        let Some(mut overrides) = overrides else {
             return Ok(Self::default());
         };
+        if let Some(old) = overrides.remove("mask_previous_cycles") {
+            overrides.entry("mask_thinking_on_compact").or_insert(old);
+        }
         let mut table: toml::Table =
             toml::from_str(include_str!("../../../config/event-compaction.toml"))
                 .expect("bundled policy");
@@ -161,6 +167,6 @@ fn default_request_batch_size() -> usize {
     EventCompactionPolicy::default().request_batch_size
 }
 
-fn default_mask_previous_cycles() -> bool {
-    EventCompactionPolicy::default().mask_previous_cycles
+fn default_mask_thinking_on_compact() -> bool {
+    EventCompactionPolicy::default().mask_thinking_on_compact
 }

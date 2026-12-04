@@ -132,9 +132,10 @@ Compaction Settings expose source-turn token budget and outbound request batch
 size separately. Continue/done belongs to one source turn, not the dispatch
 batch. Source-ordered publication and Target reconciliation remain native work.
 
-Compaction Settings include **Keep only the latest thinking and tool cycle**
-(`mask_previous_cycles`, default true), globally and by source/model. It applies
-independently of the automatic-compaction switch. The view omits earlier reasoning
-and consumed completed tool cycles before counting; native safety evidence stays
-protected. Saved policies lacking the field use the bundled default. Clearing a
+Compaction Settings include **Mask older thinking during compaction**
+(`mask_thinking_on_compact`, default true), globally and by source/model. This
+changes admitted compaction only; ordinary inference keeps thinking and tools.
+Compact discards older thinking directly and protects the latest thinking and
+its tools. The automatic-compaction switch still controls automatic admission.
+Saved policies lacking the field use the bundled default. Clearing a
 model override inherits the global/agent policy without changing another scope.

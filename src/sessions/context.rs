@@ -92,7 +92,7 @@ impl RuntimeContext for SessionContext<'_> {
         success: bool,
         output: &str,
         native_execution: bool,
-    ) -> Result<Option<(String, String, bool)>, String> {
+    ) -> Result<Option<(String, String)>, String> {
         let (output, truncated) = self.journal.canonical_output(output, native_execution)?;
         let v = native_execution
             .then(|| serde_json::from_str::<serde_json::Value>(&output).ok())
@@ -111,11 +111,7 @@ impl RuntimeContext for SessionContext<'_> {
             None
         };
         let event=self.journal.record(self.turn,"context_evidence",json!({"sequence":sequence,"tool":tool,"success":success,"output":output,"errorAnchor":error_anchor,"revision":selection["revision"],"selection":selection}))?;
-        Ok(Some((
-            format!("{event}:/output:v1"),
-            output,
-            selection["truncated"] == true,
-        )))
+        Ok(Some((format!("{event}:/output:v1"), output)))
     }
     fn check_cancelled(&self) -> Result<(), String> {
         if self.delivery_failed.get() {

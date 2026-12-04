@@ -1,7 +1,10 @@
 use atlas_agentic::{
     agents::{AgentRegistry, LocalAgent, LocalAgentDefinition},
     conversations::{ConversationService, ConversationStore},
-    models::{ModelLimits, ModelProvider, ModelRequest, ModelResponse, TokenEstimate},
+    models::{
+        ModelLimits, ModelProvider, ModelRequest, ModelResponse, SummaryRequest, SummaryResponse,
+        TokenEstimate,
+    },
     tools::{Tool, ToolDefinition, ToolRegistry, ToolResult},
     Runtime,
 };
@@ -11,6 +14,7 @@ struct Provider {
     replies: RefCell<VecDeque<ModelResponse>>,
     inputs: Rc<RefCell<Vec<String>>>,
     counts: Rc<RefCell<Vec<String>>>,
+    summaries: Rc<RefCell<Vec<String>>>,
 }
 fn input(r: &ModelRequest) -> String {
     r.history
@@ -37,6 +41,10 @@ impl ModelProvider for Provider {
             tokens: text.len() as u64,
             estimated: true,
         }))
+    }
+    fn summarize(&self, r: &SummaryRequest) -> Result<SummaryResponse, String> {
+        self.summaries.borrow_mut().push(r.content.into());
+        Ok(SummaryResponse { content: json!({"target":"Preserve user goal", "records":[{"action":"Inspect fixture", "change":"Read tool evidence"}]}).to_string(), usage:None, finish_reason:"stop".into() })
     }
     fn stream_with_usage(
         &self,
@@ -87,7 +95,7 @@ fn reply(mut content: serde_json::Value, reasoning: &str) -> ModelResponse {
     }
 }
 #[test]
-fn latest_cycle_masks_consumed_thinking_and_tools_without_erasing_raw_history() {
+fn normal_calls_keep_all_thinking_and_tools_until_compaction() {
     for (enabled, failed, bounded) in [
         (true, false, false),
         (false, false, false),
@@ -105,8 +113,8 @@ fn latest_cycle_masks_consumed_thinking_and_tools_without_erasing_raw_history() 
         let store = ConversationStore::at(dir.path().into());
         let inputs = Rc::new(RefCell::new(vec![]));
         let counts = Rc::new(RefCell::new(vec![]));
-        let definition=LocalAgentDefinition::from_toml(&format!("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nmask_previous_cycles={enabled}")).unwrap();
-        let runtime=Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(definition,Box::new(Provider{replies:RefCell::new(vec![reply(json!({"type":"tool_call","tool":"probe","args":{"label":first}}),"THINK_FIRST"),reply(json!({"type":"tool_call","tool":"probe","args":{"label":"OUTPUT_SECOND"}}),"THINK_SECOND"),reply(json!({"type":"final","content":"done"}),"THINK_FINAL")].into()),inputs:inputs.clone(),counts:counts.clone()})))] )).with_tools(ToolRegistry::new(vec![Box::new(Probe)]));
+        let definition=LocalAgentDefinition::from_toml(&format!("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nmask_thinking_on_compact={enabled}\nauto_enabled=true")).unwrap();
+        let runtime=Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(definition,Box::new(Provider{replies:RefCell::new(vec![reply(json!({"type":"tool_call","tool":"probe","args":{"label":first}}),"THINK_FIRST"),reply(json!({"type":"tool_call","tool":"probe","args":{"label":"OUTPUT_SECOND"}}),"THINK_SECOND"),reply(json!({"type":"final","content":"done"}),"THINK_FINAL")].into()),inputs:inputs.clone(),counts:counts.clone(),summaries:Rc::new(RefCell::new(vec![]))})))] )).with_tools(ToolRegistry::new(vec![Box::new(Probe)]));
         let result = ConversationService::new(&runtime, &store, 40)
             .ask("ORIGINAL_TASK", None, &mut |_| {})
             .unwrap_or_else(|e| panic!("{e}; inputs: {:?}", inputs.borrow()));
@@ -117,11 +125,8 @@ fn latest_cycle_masks_consumed_thinking_and_tools_without_erasing_raw_history() 
         assert!(seen[2].contains("THINK_SECOND"));
         assert!(seen[2].contains("OUTPUT_SECOND"));
         assert!(seen[2].contains("ORIGINAL_TASK"));
-        assert_eq!(seen[2].contains("THINK_FIRST"), !enabled);
-        assert_eq!(
-            seen[2].contains("OUTPUT_FIRST"),
-            !enabled || failed || bounded
-        );
+        assert!(seen[2].contains("THINK_FIRST"));
+        assert!(seen[2].contains("OUTPUT_FIRST"));
         assert!(
             counts.borrow().iter().any(|v| v == &seen[2]),
             "the exact selected context must be counted before inference"
@@ -148,7 +153,7 @@ fn latest_cycle_masks_consumed_thinking_and_tools_without_erasing_raw_history() 
 }
 
 #[test]
-fn rolling_mask_can_fit_history_without_invoking_compaction() {
+fn compaction_masks_old_thinking_without_a_summary_call() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
     let sessions = atlas_agentic::sessions::SessionStore::new(
@@ -160,7 +165,7 @@ fn rolling_mask_can_fit_history_without_invoking_compaction() {
         .stage_session(&sessions, None, None, chrono::Utc::now().fixed_offset())
         .unwrap();
     let id = journal.id();
-    for n in 0..5 {
+    for n in 0..9 {
         let turn = journal
             .start_turn(if n == 0 {
                 "PRESERVE_USER_REQUIREMENT"
@@ -175,7 +180,7 @@ fn rolling_mask_can_fit_history_without_invoking_compaction() {
                 json!({"callId":format!("history-{n}")}),
             )
             .unwrap();
-        journal.record(&turn,"model_reasoning",json!({"callId":format!("history-{n}"),"content":if n<4{"OLD_THINKING ".repeat(4000)}else{"LATEST_HISTORICAL_THINKING".into()}})).unwrap();
+        journal.record(&turn,"model_reasoning",json!({"callId":format!("history-{n}"),"content":if n<8{"OLD_THINKING ".repeat(4000)}else{"LATEST_HISTORICAL_THINKING".into()}})).unwrap();
         journal
             .record(
                 &turn,
@@ -183,7 +188,7 @@ fn rolling_mask_can_fit_history_without_invoking_compaction() {
                 json!({"sequence":0,"tool":"probe","arguments":{}}),
             )
             .unwrap();
-        journal.record(&turn,"tool_result",json!({"sequence":0,"tool":"probe","success":true,"summary":"read completed","details":if n<4{"OLD_OUTPUT ".repeat(5000)}else{"LATEST_HISTORICAL_OUTPUT".into()}})).unwrap();
+        journal.record(&turn,"tool_result",json!({"sequence":0,"tool":"probe","success":true,"summary":"read completed","details":if n<8{format!("TOOL_EVIDENCE_{n}")}else{"LATEST_HISTORICAL_OUTPUT".into()}})).unwrap();
         journal.finish_turn(&turn, "succeeded").unwrap();
     }
     journal.activate().unwrap();
@@ -196,19 +201,24 @@ fn rolling_mask_can_fit_history_without_invoking_compaction() {
     drop(journal);
     let inputs = Rc::new(RefCell::new(vec![]));
     let counts = Rc::new(RefCell::new(vec![]));
-    let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nmask_previous_cycles=true").unwrap();
+    let summaries = Rc::new(RefCell::new(vec![]));
+    let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nmask_thinking_on_compact=true\nauto_enabled=true").unwrap();
     let runtime = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         definition,
         Box::new(Provider {
             replies: RefCell::new(
-                vec![reply(
-                    json!({"type":"final","content":"done"}),
-                    "NEW_REASONING",
-                )]
+                vec![
+                    reply(json!({"type":"final","content":"done"}), "NEW_REASONING"),
+                    reply(
+                        json!({"type":"final","content":"done again"}),
+                        "AFTER_RESTART",
+                    ),
+                ]
                 .into(),
             ),
             inputs: inputs.clone(),
             counts: counts.clone(),
+            summaries: summaries.clone(),
         }),
     ))]));
     let result = ConversationService::new(&runtime, &store, 40)
@@ -221,10 +231,245 @@ fn rolling_mask_can_fit_history_without_invoking_compaction() {
     assert!(inputs[0].contains("LATEST_HISTORICAL_THINKING"));
     assert!(inputs[0].contains("LATEST_HISTORICAL_OUTPUT"));
     assert!(!inputs[0].contains("OLD_THINKING"));
-    assert!(!inputs[0].contains("OLD_OUTPUT"));
+    assert!(inputs[0].contains("TOOL_EVIDENCE_0"));
     assert!(inputs[0].len() < 10000);
+    assert!(summaries.borrow().is_empty());
     assert!(
-        store.compaction_view(&id).unwrap().roots.is_empty(),
-        "masking should not write a summary checkpoint"
+        store.compaction_view(&id).unwrap().checkpoint_id.is_some(),
+        "masking must publish a compact checkpoint rather than change ordinary selection"
     );
+    drop(inputs);
+    let result = ConversationService::new(&runtime, &store, 40)
+        .ask("Next ordinary turn", Some(&id), &mut |_| {})
+        .unwrap();
+    assert!(result.failure.is_none());
+    let journal = store
+        .stage_session(
+            &sessions,
+            Some(&id),
+            None,
+            chrono::Utc::now().fixed_offset(),
+        )
+        .unwrap();
+    let history = journal
+        .model_history(None)
+        .unwrap()
+        .iter()
+        .map(|m| m.content.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(history.contains("LATEST_HISTORICAL_THINKING"));
+    assert!(history.contains("NEW_REASONING"));
+    assert!(history.contains("AFTER_RESTART"));
+    assert!(!history.contains("OLD_THINKING"));
+    assert!(serde_json::to_string(&journal.events().unwrap())
+        .unwrap()
+        .contains("OLD_THINKING"));
+    assert!(store.compaction_view(&id).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn deep_compact_discards_thinking_before_generation_and_preserves_latest_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConversationStore::at(dir.path().into());
+    let sessions = atlas_agentic::sessions::SessionStore::new(
+        dir.path(),
+        atlas_agentic::observability::ObservabilityConfig::default().session,
+    )
+    .unwrap();
+    let journal = store
+        .stage_session(&sessions, None, None, chrono::Utc::now().fixed_offset())
+        .unwrap();
+    let id = journal.id();
+    for n in 0..3 {
+        let turn = journal.start_turn("Preserve user goal").unwrap();
+        journal
+            .record(
+                &turn,
+                "response_accepted",
+                json!({"callId":format!("c-{n}")}),
+            )
+            .unwrap();
+        journal.record(&turn,"model_reasoning",json!({"callId":format!("c-{n}"),"content":if n<2 {"SECRET_OLD_THINKING ".repeat(300)}else{"LATEST_THINKING".into()}})).unwrap();
+        journal
+            .record(
+                &turn,
+                "tool_call",
+                json!({"sequence":0,"tool":"probe","arguments":{}}),
+            )
+            .unwrap();
+        journal.record(&turn,"tool_result",json!({"sequence":0,"tool":"probe","success":true,"summary":"read", "details":if n<2 {format!("OLD_TOOL_EVIDENCE_{n} {}", "evidence ".repeat(200))}else{"LATEST_TOOL_EVIDENCE".into()}})).unwrap();
+        journal.finish_turn(&turn, "succeeded").unwrap();
+    }
+    journal.activate().unwrap();
+    drop(journal);
+    let summaries = Rc::new(RefCell::new(vec![]));
+    let definition = LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nrecent_exchanges=0\nrecent_work_units=0\nmask_thinking_on_compact=true").unwrap();
+    let runtime = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
+        definition,
+        Box::new(Provider {
+            replies: RefCell::new(VecDeque::new()),
+            inputs: Rc::new(RefCell::new(vec![])),
+            counts: Rc::new(RefCell::new(vec![])),
+            summaries: summaries.clone(),
+        }),
+    ))]));
+    ConversationService::new(&runtime, &store, 40)
+        .compact_depth_cancellable(
+            &id,
+            atlas_agentic::sessions::compaction::CompactionDepth::Deep,
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+    let summaries = summaries.borrow();
+    assert!(!summaries.is_empty());
+    let requests = summaries.join("\n");
+    assert!(!requests.contains("SECRET_OLD_THINKING"));
+    assert!(requests.contains("OLD_TOOL_EVIDENCE_0"));
+    assert!(requests.contains("OLD_TOOL_EVIDENCE_1"));
+    assert!(!requests.contains("LATEST_THINKING"));
+    assert!(!requests.contains("LATEST_TOOL_EVIDENCE"));
+    let journal = store
+        .stage_session(
+            &sessions,
+            Some(&id),
+            None,
+            chrono::Utc::now().fixed_offset(),
+        )
+        .unwrap();
+    let history = journal
+        .model_history(None)
+        .unwrap()
+        .iter()
+        .map(|m| m.content.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!history.contains("SECRET_OLD_THINKING"));
+    assert!(history.contains("LATEST_THINKING"));
+    assert!(history.contains("LATEST_TOOL_EVIDENCE"));
+    assert!(serde_json::to_string(&journal.events().unwrap())
+        .unwrap()
+        .contains("SECRET_OLD_THINKING"));
+    assert!(store.compaction_view(&id).unwrap().warnings.is_empty());
+}
+
+#[test]
+fn active_turn_can_compact_thinking_when_all_old_tools_are_protected() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConversationStore::at(dir.path().into());
+    let summaries = Rc::new(RefCell::new(vec![]));
+    let mut replies = VecDeque::new();
+    for _ in 0..9 {
+        replies.push_back(reply(
+            json!({"type":"tool_call","tool":"probe","args":{"label":"PROTECTED_TOOL_ERR"}}),
+            &"LARGE_ACTIVE_THINKING ".repeat(1500),
+        ));
+    }
+    replies.push_back(reply(
+        json!({"type":"final","content":"done"}),
+        "FINAL_THINKING",
+    ));
+    let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nauto_enabled=true\nmask_thinking_on_compact=true\nrecent_work_units=32").unwrap();
+    let runtime = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
+        definition,
+        Box::new(Provider {
+            replies: RefCell::new(replies),
+            inputs: Rc::new(RefCell::new(vec![])),
+            counts: Rc::new(RefCell::new(vec![])),
+            summaries: summaries.clone(),
+        }),
+    ))]))
+    .with_tools(ToolRegistry::new(vec![Box::new(Probe)]));
+    let result = ConversationService::new(&runtime, &store, 40)
+        .ask("Keep working", None, &mut |_| {})
+        .unwrap();
+    assert!(result.failure.is_none(), "{:?}", result.failure);
+    assert!(store
+        .compaction_view(&result.metadata.id)
+        .unwrap()
+        .checkpoint_id
+        .is_some());
+    assert!(summaries.borrow().is_empty());
+}
+
+#[test]
+fn compaction_can_extend_an_existing_summary_of_the_latest_thinking() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConversationStore::at(dir.path().into());
+    let sessions = atlas_agentic::sessions::SessionStore::new(
+        dir.path(),
+        atlas_agentic::observability::ObservabilityConfig::default().session,
+    )
+    .unwrap();
+    let journal = store
+        .stage_session(&sessions, None, None, chrono::Utc::now().fixed_offset())
+        .unwrap();
+    let id = journal.id();
+    let turn = journal.start_turn("Preserve user goal").unwrap();
+    journal
+        .record(
+            &turn,
+            "model_reasoning",
+            json!({"callId":"legacy","content":"LEGACY_LATEST_THINKING ".repeat(400)}),
+        )
+        .unwrap();
+    journal.finish_turn(&turn, "succeeded").unwrap();
+    journal.activate().unwrap();
+    drop(journal);
+    let runtime = |mask| {
+        let definition = LocalAgentDefinition::from_toml(&format!("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nrecent_exchanges=0\nrecent_work_units=0\nmask_thinking_on_compact={mask}")).unwrap();
+        Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
+            definition,
+            Box::new(Provider {
+                replies: RefCell::new(VecDeque::new()),
+                inputs: Rc::new(RefCell::new(vec![])),
+                counts: Rc::new(RefCell::new(vec![])),
+                summaries: Rc::new(RefCell::new(vec![])),
+            }),
+        ))]))
+    };
+    let first = runtime(false);
+    ConversationService::new(&first, &store, 40)
+        .compact_depth_cancellable(
+            &id,
+            atlas_agentic::sessions::compaction::CompactionDepth::Deep,
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+    let predecessor = store.compaction_view(&id).unwrap();
+    assert!(!predecessor.roots.is_empty());
+    let journal = store
+        .stage_session(
+            &sessions,
+            Some(&id),
+            None,
+            chrono::Utc::now().fixed_offset(),
+        )
+        .unwrap();
+    let turn = journal.start_turn("Read more evidence").unwrap();
+    journal
+        .record(
+            &turn,
+            "tool_call",
+            json!({"sequence":0,"tool":"probe","arguments":{}}),
+        )
+        .unwrap();
+    journal.record(&turn,"tool_result",json!({"sequence":0,"tool":"probe","success":true,"summary":"read","details":"NEW_TOOL_EVIDENCE ".repeat(500)})).unwrap();
+    journal.finish_turn(&turn, "succeeded").unwrap();
+    drop(journal);
+    let second = runtime(true);
+    ConversationService::new(&second, &store, 40)
+        .compact_depth_cancellable(
+            &id,
+            atlas_agentic::sessions::compaction::CompactionDepth::Deep,
+            &mut |_| {},
+            None,
+        )
+        .unwrap();
+    let next = store.compaction_view(&id).unwrap();
+    assert_ne!(next.checkpoint_id, predecessor.checkpoint_id);
+    assert!(next.warnings.is_empty());
+    assert!(next.roots.iter().any(|n| n.id == predecessor.roots[0].id));
 }

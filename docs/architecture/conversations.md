@@ -39,26 +39,27 @@ outcomes. Exclude superseded assistant text, progress previews, timing/usage
 metadata and arbitrary diagnostics from model history.
 
 Protocol-accepted provider reasoning text is retained separately from visible
-answers. The default `mask_previous_cycles` policy keeps only the latest accepted
-model/thinking cycle per owner in ordinary model context. Earlier reasoning and
-consumed successful tool calls/results are omitted before provider counting;
-user messages and assistant answers remain. The current continuation follows the
-same window, including within one chat turn. An accepted cycle without reasoning
-also clears the previous reasoning from context. Native pending, unobserved, failed,
-unknown and explicitly bounded/unrecoverable evidence remains protected. A
-successful read does not turn a failed command into a successful command.
+answers. Ordinary requests keep earlier thinking and tool evidence, including
+within the active turn. `mask_thinking_on_compact` defaults to true and takes
+effect only when manual/automatic compaction actually runs. The compactor drops
+older reasoning directly and protects the latest thinking and its tool cycle per
+owner. Dropped reasoning text never enters record-generation requests; tools
+outside the protected cycle still use normal record compaction. If dropping
+reasoning alone reaches the target, no summary model call is needed.
 
-Masking is a deterministic view, not a summary job. It can avoid compaction when
-the selected request fits; normal token limits and compaction remain the fallback.
-Raw journal events, source fingerprints and original compaction inputs are
-unchanged. Existing Target/records stay visible. An explicit policy value of
-false restores ordinary full-cycle context. Global and model overrides use the
-same Compaction Settings precedence. No actions are replayed to recover omitted
-evidence, and masked raw fields do not become fork read grants.
+Thinking omissions are validated checkpoint metadata, committed with the normal
+compaction publication/acceptance rules. They persist across later requests and
+restart; failed unpublished compaction leaves ordinary context intact. New
+thinking accumulates normally until the next compact. Original journals and
+source fingerprints remain unchanged, and masked raw fields do not become fork
+read grants. Existing Target/records remain visible. Global and model overrides
+use the same Compaction Settings precedence. Disabling the setting prevents new
+omissions; it does not undo published lossy checkpoints.
 
 Subsequent requests, including continuations of the current turn, receive
-retained reasoning as labelled historical deliberation. Counts include it and record extraction
-can preserve its decisions/plans without treating them as completed work. It is
+retained reasoning as labelled historical deliberation. Counts include it. When
+masking is disabled, record extraction can preserve its decisions/plans without
+treating them as completed work. It is
 not displayed as a chat message; metadata-only `thinking` events remain excluded.
 Only text returned by the provider is available; hidden/encrypted reasoning state
 is not reconstructed. See [provider contracts](model-providers.md#returned-reasoning-text).

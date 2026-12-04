@@ -315,8 +315,6 @@ mod tests {
             created_at: chrono::Utc::now(),
         }];
         let mut inner = StaticContext {
-            reasoning_indices: vec![],
-            latest_cycle_start: 0,
             history: history.as_slice().into(),
             activity_context: None,
         };

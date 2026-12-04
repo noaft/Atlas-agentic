@@ -131,7 +131,7 @@ fn accepted_reasoning_reaches_tool_continuation_token_count_restart_and_compacti
     let counts = Rc::new(RefCell::new(vec![]));
     let summaries = Rc::new(RefCell::new(vec![]));
     let build = |replies: Vec<ModelResponse>| {
-        let definition=LocalAgentDefinition::from_toml("name='test'\ndisplay_name='Test'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nrecent_exchanges=1\nmask_previous_cycles=false").unwrap();
+        let definition=LocalAgentDefinition::from_toml("name='test'\ndisplay_name='Test'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'\n[event_compaction]\nrecent_exchanges=1\nmask_thinking_on_compact=false").unwrap();
         Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
             definition,
             Box::new(ThinkingProvider {

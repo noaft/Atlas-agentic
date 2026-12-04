@@ -79,24 +79,26 @@ latch and block further mutations at checked runtime boundaries.
 
 Provider-returned reasoning text is stored separately in `model_reasoning` after
 response acceptance. It is excluded from transcript messages and streamed answer
-previews. Unmasked model history includes it in source order as historical deliberation,
-not action evidence. Effective inference uses the configured latest-cycle window;
-raw journal inspection still returns all retained reasoning. Current-turn reasoning is included in subsequent tool/wakeup
-continuations and pinned during that active turn; older reasoning is eligible
-for ordinary record compaction. It participates in request counts and source
-fingerprints. Native thinking metadata remains display/activity metadata only.
-Truncation and credential redaction follow the existing private event policy.
-No thinking is reconstructed for older sessions that did not retain it.
+previews. Ordinary model requests retain reasoning as historical deliberation,
+not action evidence, until compaction publishes an omission or summary. With
+`mask_thinking_on_compact`, older reasoning is discarded directly during compact;
+the latest reasoning and its tools per owner remain raw and protected. Metadata-only
+thinking events remain excluded. No reasoning is reconstructed for older sessions.
 
-Cycle identity is RAM-only projection metadata derived from protocol-accepted
-call IDs, reasoning events and originating tool requests, scoped by turn/run.
-Delayed results keep their original request's cycle. A known legacy turn without
-accepted-call markers can supply a conservative tool-cycle fallback; unknown
-origins remain visible. Full projection and incremental source indexing use the
-same rules. Cycle identity and masking flags are not added to source fingerprints
-or saved event schemas. Masked history IDs are excluded from frozen child read
-grants; raw event/source coverage is never rewritten by masking. The omission
-marker is configured in `config/context-cycle-mask.txt`.
+Cycle identity is RAM-only metadata derived from accepted calls and reasoning,
+scoped by turn/run. Delayed tool results keep their originating request's cycle.
+Unknown origins remain conservative. Full and incremental projection use the
+same rules; cycle identity and mask eligibility do not change source fingerprints.
+Checkpoint `maskedReasoningIds` records only eligible old `model_reasoning`
+items, validated against the original source prefix and effective policy. Native
+`thinkingMaskVersion` opts new checkpoints into latest-thinking pin semantics;
+older checkpoints replay their original pin rules. Later publications preserve
+validated inherited coverage while checking current pins on new coverage. A
+mask-only checkpoint needs no generated nodes but must reduce the complete request.
+Original event text remains in the journal. Masked IDs are excluded from history
+read grants. Record generation sees only an omission marker with source identity,
+never the discarded reasoning text, preserving ordered coverage and batching.
+The context omission notice is configured in `config/context-cycle-mask.txt`.
 
 Projection preserves ordered user inputs, assistant answers and failed or
 interrupted turns. A failed turn without assistant content can display an empty

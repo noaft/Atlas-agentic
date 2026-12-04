@@ -588,8 +588,6 @@ impl ToolAuthorizer for RunAuthorizer {
 }
 struct FrozenContext {
     history: Vec<ConversationMessage>,
-    reasoning_indices: Vec<usize>,
-    latest_cycle_start: usize,
     memory_blocks: Vec<crate::conversations::MemoryBlock>,
     activity_context: String,
     output_limit: u64,
@@ -598,8 +596,6 @@ impl FrozenContext {
     fn empty(output_limit: u64) -> Self {
         Self {
             history: vec![],
-            reasoning_indices: vec![],
-            latest_cycle_start: 0,
             memory_blocks: vec![],
             activity_context: String::new(),
             output_limit,
@@ -607,17 +603,12 @@ impl FrozenContext {
     }
 }
 impl RuntimeContext for FrozenContext {
-    fn record_accepted_response(&mut self, _call_id: &str) -> Result<(), String> {
-        self.latest_cycle_start = self.history.len();
-        Ok(())
-    }
     fn record_reasoning(
         &mut self,
         _call_id: &str,
         _model: &str,
         content: &str,
     ) -> Result<(), String> {
-        self.reasoning_indices.push(self.history.len());
         self.history
             .push(crate::runtime::context::reasoning_message(content));
         Ok(())
@@ -648,15 +639,9 @@ impl RuntimeContext for FrozenContext {
             .chain(output_limit)
             .fold(self.output_limit, u64::min);
         let max_output_tokens = Some(output_reserve);
-        let history = crate::runtime::context::selected_reasoning_history(
-            &self.history,
-            &self.reasoning_indices,
-            self.latest_cycle_start,
-            agent.event_compaction_policy().mask_previous_cycles,
-        );
         let input = crate::agents::AgentRequest {
             input: request.input,
-            history: &history,
+            history: &self.history,
             memory_blocks: &self.memory_blocks,
             tools: request.tools,
             activity_context: Some(&self.activity_context),
@@ -688,7 +673,7 @@ impl RuntimeContext for FrozenContext {
             });
         }
         Ok(PreparedContext {
-            history,
+            history: self.history.clone(),
             memory_blocks: self.memory_blocks.clone(),
             activity_context: self.activity_context.clone(),
             max_output_tokens,
@@ -2004,23 +1989,6 @@ mod independent_budget_tests {
             .contains("Preserve caller compatibility"));
         assert_eq!(prepared.max_output_tokens, Some(12));
         assert!(FrozenContext::empty(500).history.is_empty());
-        context
-            .record_accepted_response("without-reasoning")
-            .unwrap();
-        let selected = context
-            .prepare(
-                &agent(99),
-                ContextPreparationRequest {
-                    input: "child task",
-                    tools: &[],
-                    images: &[],
-                    latest_usage: None,
-                },
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(selected.history.is_empty());
-        assert_eq!(context.history.len(), 1);
     }
     #[test]
     fn frozen_child_enforces_independent_input_and_output_limits_without_combined_capacity() {

@@ -55,7 +55,7 @@ pub trait RuntimeContext {
         _success: bool,
         _output: &str,
         _native_execution: bool,
-    ) -> Result<Option<(String, String, bool)>, String> {
+    ) -> Result<Option<(String, String)>, String> {
         Ok(None)
     }
     fn prepared_input(&self) -> Option<&str> {
@@ -68,10 +68,6 @@ pub trait RuntimeContext {
 
     fn record_step(&self, _kind: &str, _data: serde_json::Value) -> Result<(), String> {
         Ok(())
-    }
-
-    fn record_accepted_response(&mut self, call_id: &str) -> Result<(), String> {
-        self.record_step("response_accepted", serde_json::json!({"callId":call_id}))
     }
 
     fn record_reasoning(
@@ -108,8 +104,6 @@ pub trait RuntimeContext {
 }
 pub struct StaticContext<'a> {
     pub history: std::borrow::Cow<'a, [ConversationMessage]>,
-    pub reasoning_indices: Vec<usize>,
-    pub latest_cycle_start: usize,
     pub activity_context: Option<&'a str>,
 }
 
@@ -133,10 +127,6 @@ impl RuntimeContext for CancellableContext<'_> {
             })
     }
 
-    fn record_accepted_response(&mut self, call_id: &str) -> Result<(), String> {
-        self.check_cancelled()?;
-        self.inner.record_accepted_response(call_id)
-    }
     fn record_reasoning(
         &mut self,
         call_id: &str,
@@ -201,17 +191,12 @@ impl RuntimeContext for CancellableContext<'_> {
     }
 }
 impl RuntimeContext for StaticContext<'_> {
-    fn record_accepted_response(&mut self, _call_id: &str) -> Result<(), String> {
-        self.latest_cycle_start = self.history.len();
-        Ok(())
-    }
     fn record_reasoning(
         &mut self,
         _call_id: &str,
         _model: &str,
         content: &str,
     ) -> Result<(), String> {
-        self.reasoning_indices.push(self.history.len());
         self.history.to_mut().push(reasoning_message(content));
         Ok(())
     }
@@ -227,18 +212,13 @@ impl RuntimeContext for StaticContext<'_> {
     }
     fn prepare(
         &mut self,
-        agent: &dyn Agent,
+        _: &dyn Agent,
         _: ContextPreparationRequest<'_>,
         _: &mut dyn FnMut(&ToolEvent),
     ) -> Result<PreparedContext, String> {
         Ok(PreparedContext {
             memory_blocks: vec![],
-            history: selected_reasoning_history(
-                &self.history,
-                &self.reasoning_indices,
-                self.latest_cycle_start,
-                agent.event_compaction_policy().mask_previous_cycles,
-            ),
+            history: self.history.to_vec(),
             activity_context: self.activity_context.unwrap_or_default().into(),
             max_output_tokens: None,
         })
@@ -659,69 +639,5 @@ pub(crate) fn reasoning_message(content: &str) -> ConversationMessage {
             "[Historical Atlas model reasoning; not an action or verified outcome] {content}"
         ),
         created_at: chrono::Utc::now(),
-    }
-}
-
-pub(crate) fn selected_reasoning_history(
-    history: &[ConversationMessage],
-    reasoning_indices: &[usize],
-    latest_cycle_start: usize,
-    mask: bool,
-) -> Vec<ConversationMessage> {
-    history
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !(mask && *i < latest_cycle_start && reasoning_indices.contains(i)))
-        .map(|(_, message)| message.clone())
-        .collect()
-}
-
-#[cfg(test)]
-mod cycle_tests {
-    use super::*;
-    #[test]
-    fn accepted_cycle_without_reasoning_hides_prior_thinking_only() {
-        let mut context = StaticContext {
-            history: std::borrow::Cow::Owned(vec![reasoning_message("caller baseline")]),
-            reasoning_indices: vec![],
-            latest_cycle_start: 0,
-            activity_context: None,
-        };
-        context.record_accepted_response("first").unwrap();
-        context
-            .record_reasoning("first", "fake", "old thinking")
-            .unwrap();
-        assert_eq!(
-            selected_reasoning_history(
-                &context.history,
-                &context.reasoning_indices,
-                context.latest_cycle_start,
-                true
-            )
-            .len(),
-            2
-        );
-        context
-            .record_accepted_response("without-reasoning")
-            .unwrap();
-        let selected = selected_reasoning_history(
-            &context.history,
-            &context.reasoning_indices,
-            context.latest_cycle_start,
-            true,
-        );
-        assert_eq!(selected.len(), 1);
-        assert!(selected[0].content.contains("caller baseline"));
-        assert_eq!(
-            selected_reasoning_history(
-                &context.history,
-                &context.reasoning_indices,
-                context.latest_cycle_start,
-                false
-            )
-            .len(),
-            2
-        );
-        assert_eq!(context.history.len(), 2);
     }
 }

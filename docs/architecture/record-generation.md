@@ -157,15 +157,18 @@ scheduling, not native pin reconstruction. Existing global/provider-model User
 Settings expose source-turn budget, batch size, output, retry, continuation,
 job/deadline and protection controls through one shared policy.
 
-## Masking before compaction
+## Thinking masking during compaction
 
-`mask_previous_cycles` defaults to true and is exposed in global/model User
-Settings independently of `auto_enabled`. Ordinary request selection omits older
-reasoning and consumed successful tool evidence before counting. The latest
-accepted model/thinking cycle remains per owner; pending, unobserved, failed and
-unknown outcomes retain native protection. Recency-only pins do not expand the
-rolling window. Source events, item fingerprints, checkpoint coverage, Target and
-records remain authoritative and unchanged. Generation still receives original
-eligible source data, so masking cannot silently remove source coverage or alter
-an existing checkpoint digest. Manual deep compaction remains explicit; normal
-compaction can be skipped when the masked request already fits its targets.
+`mask_thinking_on_compact` defaults to true and is exposed in global/model User
+Settings independently of `auto_enabled`. Ordinary requests retain thinking and
+tool evidence. Only an admitted compaction removes older reasoning, retaining
+the latest reasoning and its tool cycle per owner. Tools otherwise follow normal
+record compaction and native pending/error/evidence protections.
+
+Native checkpoint `maskedReasoningIds` persists the omission only after verified
+publication. Source events and fingerprints remain unchanged. Record generation
+receives source identity and omission metadata instead of discarded reasoning
+text, preserving coverage, packing and batch scheduling. If native masking alone
+reaches the request target, no generation is needed. New reasoning accumulates
+until the next compact; disabling this option does not undo earlier checkpoints.
+The previous saved field `mask_previous_cycles` is accepted as a legacy alias.

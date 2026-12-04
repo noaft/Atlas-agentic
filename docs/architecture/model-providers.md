@@ -39,10 +39,12 @@ provider options; provider-hidden reasoning/encrypted reasoning replay remains
 outside this textual-context feature.
 
 After protocol acceptance, the runtime retains nonblank reasoning for subsequent
-requests. Ordinary context applies the selected latest-cycle masking policy
-before the shared payload builders and token counts. Hidden historical reasoning
-is not replayed as native encrypted/provider reasoning state. Source projection and normal provider payload builders include this
-labelled historical data in token accounting and compaction. Private session
+requests. Ordinary inference retains it until compaction publishes an omission
+or summary. Thinking discarded during compaction is not sent to the summarizer
+or replayed as native encrypted/provider reasoning state. Source projection and
+normal provider payload builders include retained
+labelled historical data in token accounting; record extraction can use reasoning
+when compact-time masking is disabled. Private session
 storage applies normal bounds/redaction; diagnostics contain no reasoning text.
 Failed, interrupted, steered-away and protocol-invalid replies do not commit
 reasoning. Reasoning-only replies still fail the existing completion checks.

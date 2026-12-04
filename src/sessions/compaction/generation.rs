@@ -418,7 +418,7 @@ pub(super) fn summarize(
         limits: calls.op.agent.model_limits()?,
         independent_limits: calls.op.agent.independent_token_limits()?,
     };
-    let mut draft=calls.draft.take().filter(|d|super::digest(&d.key)==super::digest(&key)).unwrap_or_else(||GenerationDraft{key,sources:if children.is_empty(){src.iter().map(|i|json!({"itemId":i.id,"message":i.message,"fact":i.fact,"observationProvenance":i.provenance})).collect()}else{children.iter().map(|n|json!({"childId":n.id,"summary":n.summary,"sourceItemIds":n.source_item_ids})).collect()},units:if children.is_empty(){src.iter().map(|i|(i.id.clone(),1)).collect()}else{children.iter().map(|n|(n.id.clone(),n.source_item_ids.len())).collect()},turns:vec![],completed:None,reconciliation:None});
+    let mut draft=calls.draft.take().filter(|d|super::digest(&d.key)==super::digest(&key)).unwrap_or_else(||GenerationDraft{key,sources:if children.is_empty(){src.iter().map(|i|if i.mask_for_compact { json!({"itemId":i.id,"omitted":"historical_thinking"}) } else { json!({"itemId":i.id,"message":i.message,"fact":i.fact,"observationProvenance":i.provenance}) }).collect()}else{children.iter().map(|n|json!({"childId":n.id,"summary":n.summary,"sourceItemIds":n.source_item_ids})).collect()},units:if children.is_empty(){src.iter().map(|i|(i.id.clone(),1)).collect()}else{children.iter().map(|n|(n.id.clone(),n.source_item_ids.len())).collect()},turns:vec![],completed:None,reconciliation:None});
     let scheduled = if draft.reconciliation.is_some() {
         Ok(())
     } else {

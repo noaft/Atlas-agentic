@@ -19,7 +19,7 @@ pub(crate) struct Item {
     pub kind: String,
     pub fact: Option<String>,
     pub pinned: bool,
-    pub mask_protected: bool,
+    pub mask_for_compact: bool,
     pub cycle: Option<u64>,
     pub input_id: Option<String>,
     pub error_anchor: Option<String>,
@@ -100,7 +100,7 @@ impl Item {
             kind: e.kind.clone(),
             fact,
             pinned: false,
-            mask_protected: false,
+            mask_for_compact: false,
             cycle: None,
             provenance: "historical",
         }
@@ -238,15 +238,13 @@ impl Ledger {
         policy: &EventCompactionPolicy,
         src: &mut [Item],
     ) {
-        let mut safety = policy.clone();
-        safety.recent_exchanges = 0;
-        safety.recent_work_units = 0;
-        self.mark_pins(events, active, &safety, src);
-        for item in src.iter_mut() {
-            item.mask_protected = item.pinned;
-        }
         self.mark_pins(events, active, policy, src);
+        for item in src.iter_mut() {
+            item.mask_for_compact = false;
+        }
+        super::masking::mark(src, policy.mask_thinking_on_compact);
     }
+
     pub fn mark_pins(
         &self,
         events: &[SessionEvent],

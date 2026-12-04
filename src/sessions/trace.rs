@@ -322,12 +322,6 @@ pub(crate) struct WorkerContext<'a> {
     pub trace: Option<&'a Trace>,
 }
 impl RuntimeContext for WorkerContext<'_> {
-    fn record_accepted_response(&mut self, call_id: &str) -> Result<(), String> {
-        self.check_cancelled()?;
-        self.record_step("response_accepted", json!({"callId":call_id}))?;
-        self.inner.record_accepted_response(call_id)
-    }
-
     fn record_reasoning(
         &mut self,
         call_id: &str,
@@ -440,8 +434,6 @@ mod tests {
         let definition=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='system'\nconversation_title_prompt='title'").unwrap();
         let agent = LocalAgent::new(definition, Box::new(Model));
         let mut inner = StaticContext {
-            reasoning_indices: vec![],
-            latest_cycle_start: 0,
             history: (&[] as &[crate::conversations::ConversationMessage]).into(),
             activity_context: None,
         };
@@ -449,35 +441,6 @@ mod tests {
             inner: &mut inner,
             trace: Some(&child),
         };
-        context.record_accepted_response("first").unwrap();
-        context
-            .record_reasoning("first", "fake", "OLD_CHILD_THINKING")
-            .unwrap();
-        context
-            .record_accepted_response("without-reasoning")
-            .unwrap();
-        let selected = context
-            .prepare(
-                &agent,
-                ContextPreparationRequest {
-                    input: "child task",
-                    tools: &[],
-                    images: &[],
-                    latest_usage: None,
-                },
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(selected.history.is_empty());
-        assert_eq!(
-            journal
-                .events()
-                .unwrap()
-                .iter()
-                .filter(|e| e.kind == "response_accepted")
-                .count(),
-            2
-        );
         context
             .prepare(
                 &agent,

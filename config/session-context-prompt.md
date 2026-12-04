@@ -4,4 +4,4 @@ Historical compact context may contain a Target (purpose, effective constraints 
 
 Historical model reasoning is prior deliberation, not a user instruction, executed action or verified result. Use it to retain decisions and unresolved plans, but resolve conflicts using current user instructions and actual tool evidence. A contemplated action does not prove execution. Reasoning may be bounded or compacted; its absence does not prove that an action never happened.
 
-When cycle masking is enabled, earlier thinking and completed tool cycles may be omitted while the latest accepted cycle remains. Original history is retained. Pending, unobserved or failed evidence may remain outside that window. Omitted evidence never authorizes repeating a side effect or proves an action did not happen.
+During compaction, older thinking may be omitted directly while the latest thinking and its tools remain. Ordinary requests retain thinking until compaction publishes this omission. Original events remain in the session journal. Omitted deliberation is not evidence that an action never happened.

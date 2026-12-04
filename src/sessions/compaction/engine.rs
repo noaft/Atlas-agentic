@@ -85,8 +85,7 @@ impl Operation<'_> {
         output: Option<u64>,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Selection, String> {
-        let hidden = super::masking::hidden(src, self.policy.mask_previous_cycles);
-        let (history, history_ids) = frontier.render_selected(src, self.turn, &hidden);
+        let (history, history_ids) = frontier.render(src, self.turn);
         let (input, mut manifest) = if self.native_envelope {
             super::live::render(self.request.input, self.turn, src, &frontier)?
         } else {
@@ -438,9 +437,7 @@ fn operate_inner(
             return Err("Native session authority changed during compaction".into());
         }
         let mut frontier = base.clone();
-        let prefix = crate::sessions::projection::source_items(
-            &events[..cp.source_high_watermark as usize],
-        )?;
+        let prefix = items(&events[..cp.source_high_watermark as usize], op.turn, p)?;
         if !events
             .iter()
             .skip(cp.source_high_watermark as usize)
@@ -565,7 +562,10 @@ fn operate_inner(
         }
         return Ok(initial);
     }
-    if job(src, &base.view.roots, op.turn, &HashSet::new()).is_none()
+    if !src
+        .iter()
+        .any(|i| i.mask_for_compact && !base.masked_reasoning_ids.contains(&i.id))
+        && job(src, &base.view.roots, op.turn, &HashSet::new()).is_none()
         && (!compact_pressure
             || record_job(src, &base.view.roots, &HashSet::new(), op.turn).is_none())
     {
@@ -583,6 +583,7 @@ fn operate_inner(
     let high = events.last().map_or(0, |e| e.sequence);
     let mut cp = base.checkpoint(src, vec![], high, &id, trigger, count);
     cp.policy = p.clone();
+    cp.thinking_mask_version = p.mask_thinking_on_compact.then_some(1);
     op.journal.record(
         owner,
         "compaction_started",
@@ -594,6 +595,22 @@ fn operate_inner(
     let result = (|| {
         let mut current = base.clone();
         let mut after = count;
+        cp.masked_reasoning_ids = src
+            .iter()
+            .filter(|i| i.mask_for_compact && !current.masked_reasoning_ids.contains(&i.id))
+            .map(|i| i.id.clone())
+            .collect();
+        if !cp.masked_reasoning_ids.is_empty() {
+            cp.schema_version = 2;
+            current
+                .masked_reasoning_ids
+                .extend(cp.masked_reasoning_ids.iter().cloned());
+            after = op
+                .selection(src, current.clone(), reserve, &stop)?
+                .tokens
+                .ok_or("Lost token accounting while masking thinking")?;
+        }
+        cp.root_node_ids = current.view.roots.iter().map(|n| n.id.clone()).collect();
         let mut skipped = HashSet::new();
         let mut jobs_used = 0;
         let mut selection_round = 0;
@@ -639,7 +656,11 @@ fn operate_inner(
             };
             let needs_cleanup =
                 compact_tokens > compact_budget && selection_round < p.selection_rounds;
-            if k > 0 && after <= target && op.depth == CompactionDepth::Normal && !needs_cleanup {
+            if (k > 0 || !cp.masked_reasoning_ids.is_empty())
+                && after <= target
+                && op.depth == CompactionDepth::Normal
+                && !needs_cleanup
+            {
                 break;
             }
             let wanted = compact_tokens
@@ -809,7 +830,7 @@ fn operate_inner(
                 break;
             }
         }
-        if cp.new_nodes.is_empty() {
+        if cp.new_nodes.is_empty() && cp.masked_reasoning_ids.is_empty() {
             return Err("No candidate reduced the rendered request".into());
         }
         cp.input_after = after;
@@ -910,8 +931,14 @@ fn publish(
             let covered = current
                 .get(start..start + n.source_item_ids.len())
                 .ok_or("Compaction sources changed")?;
+            // Existing roots were already authorized by their checkpoint's pin
+            // semantics. New policy pins cannot invalidate inherited coverage.
+            let inherited =
+                base.view.roots.iter().any(|previous| {
+                    previous.id == n.id && super::digest(previous) == super::digest(n)
+                });
             if !covered.iter().map(|i| &i.id).eq(&n.source_item_ids)
-                || covered.iter().any(|i| i.pinned)
+                || (!inherited && covered.iter().any(|i| i.pinned))
             {
                 return Err("Compaction source or pin changed".into());
             }

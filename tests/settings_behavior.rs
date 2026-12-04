@@ -405,14 +405,14 @@ fn compaction_policy_reloads_with_model_and_endpoint_precedence() {
     let source_id = effective.source.unwrap().source_id;
     let global = atlas_agentic::sessions::compaction::EventCompactionPolicy {
         auto_enabled: true,
-        mask_previous_cycles: false,
+        mask_thinking_on_compact: false,
         request_batch_size: 2,
         ..Default::default()
     };
     let model_policy = atlas_agentic::sessions::compaction::EventCompactionPolicy {
         trigger_percent: 96,
         request_batch_size: 4,
-        mask_previous_cycles: true,
+        mask_thinking_on_compact: true,
         ..global.clone()
     };
     saved.compaction.global = Some(global.clone());
@@ -522,13 +522,25 @@ fn old_compaction_policies_default_request_batch_size_and_reject_invalid_sizes()
 }
 
 #[test]
-fn old_compaction_policy_defaults_cycle_masking_and_preserves_explicit_off() {
+fn old_compaction_policy_defaults_compact_masking_and_preserves_explicit_off() {
     use atlas_agentic::sessions::compaction::EventCompactionPolicy;
     let mut old = serde_json::to_value(EventCompactionPolicy::default()).unwrap();
-    old.as_object_mut().unwrap().remove("mask_previous_cycles");
+    old.as_object_mut()
+        .unwrap()
+        .remove("mask_thinking_on_compact");
     let policy: EventCompactionPolicy = serde_json::from_value(old.clone()).unwrap();
-    assert!(policy.mask_previous_cycles);
-    old["mask_previous_cycles"] = serde_json::json!(false);
+    assert!(policy.mask_thinking_on_compact);
+    old["mask_thinking_on_compact"] = serde_json::json!(false);
     let policy: EventCompactionPolicy = serde_json::from_value(old).unwrap();
-    assert!(!policy.mask_previous_cycles);
+    assert!(!policy.mask_thinking_on_compact);
+    let mut alias = serde_json::to_value(EventCompactionPolicy::default()).unwrap();
+    alias
+        .as_object_mut()
+        .unwrap()
+        .remove("mask_thinking_on_compact");
+    alias["mask_previous_cycles"] = serde_json::json!(false);
+    let policy: EventCompactionPolicy = serde_json::from_value(alias).unwrap();
+    assert!(!policy.mask_thinking_on_compact);
+    let definition=atlas_agentic::agents::LocalAgentDefinition::from_toml("name='test'\ndisplay_name='Test'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nmask_previous_cycles=false").unwrap();
+    assert!(!definition.event_compaction.mask_thinking_on_compact);
 }

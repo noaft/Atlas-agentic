@@ -173,7 +173,7 @@ function updateCompactionInputs(container: HTMLElement, state: Readonly<ChatStat
   reset.textContent = scope?.kind === "model" ? "Clear model policy" : "Reset to agent defaults";
   if (!policy) return;
   panel.querySelector<HTMLInputElement>('[data-compaction-field="auto_enabled"]')!.checked = policy.auto_enabled;
-  panel.querySelector<HTMLInputElement>('[data-compaction-field="mask_previous_cycles"]')!.checked = policy.mask_previous_cycles;
+  panel.querySelector<HTMLInputElement>('[data-compaction-field="mask_thinking_on_compact"]')!.checked = policy.mask_thinking_on_compact;
   for (const [key] of compactionControls) {
     const input = panel.querySelector<HTMLInputElement>(`[data-compaction-field="${key}"]`)!;
     const value = Number.isFinite(policy[key]) ? String(policy[key]) : "";
@@ -221,12 +221,12 @@ function compactionSection(store: ChatStore): HTMLElement {
   controls.append(auto);
   const mask = document.createElement("input");
   mask.type = "checkbox";
-  mask.dataset.compactionField = "mask_previous_cycles";
-  mask.dataset.settingsField = "Keep only the latest thinking and tool cycle";
-  mask.addEventListener("change", () => update({mask_previous_cycles: mask.checked}));
+  mask.dataset.compactionField = "mask_thinking_on_compact";
+  mask.dataset.settingsField = "Mask older thinking during compaction";
+  mask.addEventListener("change", () => update({mask_thinking_on_compact: mask.checked}));
   const masking = document.createElement("label");
   masking.className = "settings-check";
-  masking.append(mask, "Keep only the latest thinking and tool cycle");
+  masking.append(mask, "Mask older thinking during compaction");
   controls.append(masking);
   for (const [key, label, min, max] of compactionControls) {
     const input = document.createElement("input");

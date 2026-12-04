@@ -20,4 +20,4 @@ max_continuations = 4
 
 request_batch_size = 3
 
-mask_previous_cycles = true
+mask_thinking_on_compact = true

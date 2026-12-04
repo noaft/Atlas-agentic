@@ -269,7 +269,7 @@ export type ApiKeySource = "missing" | "settings" | "environment";
 
 export interface CompactionPolicy {
   auto_enabled: boolean;
-  mask_previous_cycles: boolean;
+  mask_thinking_on_compact: boolean;
   trigger_percent: number;
   target_percent: number;
   compact_budget_percent: number;
