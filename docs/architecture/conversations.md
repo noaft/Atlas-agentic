@@ -39,8 +39,25 @@ outcomes. Exclude superseded assistant text, progress previews, timing/usage
 metadata and arbitrary diagnostics from model history.
 
 Protocol-accepted provider reasoning text is retained separately from visible
-answers. Subsequent requests, including continuations of the current turn, receive
-it as labelled historical deliberation. Counts include it and record extraction
+answers. The default `mask_previous_cycles` policy keeps only the latest accepted
+model/thinking cycle per owner in ordinary model context. Earlier reasoning and
+consumed successful tool calls/results are omitted before provider counting;
+user messages and assistant answers remain. The current continuation follows the
+same window, including within one chat turn. An accepted cycle without reasoning
+also clears the previous reasoning from context. Native pending, unobserved, failed,
+unknown and explicitly bounded/unrecoverable evidence remains protected. A
+successful read does not turn a failed command into a successful command.
+
+Masking is a deterministic view, not a summary job. It can avoid compaction when
+the selected request fits; normal token limits and compaction remain the fallback.
+Raw journal events, source fingerprints and original compaction inputs are
+unchanged. Existing Target/records stay visible. An explicit policy value of
+false restores ordinary full-cycle context. Global and model overrides use the
+same Compaction Settings precedence. No actions are replayed to recover omitted
+evidence, and masked raw fields do not become fork read grants.
+
+Subsequent requests, including continuations of the current turn, receive
+retained reasoning as labelled historical deliberation. Counts include it and record extraction
 can preserve its decisions/plans without treating them as completed work. It is
 not displayed as a chat message; metadata-only `thinking` events remain excluded.
 Only text returned by the provider is available; hidden/encrypted reasoning state

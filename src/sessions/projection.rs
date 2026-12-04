@@ -496,5 +496,10 @@ pub(super) fn source_items(events: &[SessionEvent]) -> Result<Vec<Item>, String>
             ));
         }
     }
+    let mut cycles = super::compaction::masking::CycleIndex::default();
+    for event in events {
+        cycles.observe(event);
+    }
+    cycles.stamp(&mut history);
     Ok(history)
 }

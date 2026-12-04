@@ -85,7 +85,8 @@ impl Operation<'_> {
         output: Option<u64>,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<Selection, String> {
-        let (history, history_ids) = frontier.render(src, self.turn);
+        let hidden = super::masking::hidden(src, self.policy.mask_previous_cycles);
+        let (history, history_ids) = frontier.render_selected(src, self.turn, &hidden);
         let (input, mut manifest) = if self.native_envelope {
             super::live::render(self.request.input, self.turn, src, &frontier)?
         } else {

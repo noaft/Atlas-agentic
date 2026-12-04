@@ -19,6 +19,8 @@ pub(crate) struct Item {
     pub kind: String,
     pub fact: Option<String>,
     pub pinned: bool,
+    pub mask_protected: bool,
+    pub cycle: Option<u64>,
     pub input_id: Option<String>,
     pub error_anchor: Option<String>,
     pub selected_offset: Option<usize>,
@@ -98,6 +100,8 @@ impl Item {
             kind: e.kind.clone(),
             fact,
             pinned: false,
+            mask_protected: false,
+            cycle: None,
             provenance: "historical",
         }
     }
@@ -138,7 +142,7 @@ pub(crate) fn items(
     for e in events {
         ledger.observe(e);
     }
-    ledger.mark_pins(events, active, policy, &mut src);
+    ledger.mark_context_pins(events, active, policy, &mut src);
     Ok(src)
 }
 #[derive(Default)]
@@ -226,6 +230,22 @@ impl Ledger {
             }
             _ => (),
         }
+    }
+    pub fn mark_context_pins(
+        &self,
+        events: &[SessionEvent],
+        active: Option<&str>,
+        policy: &EventCompactionPolicy,
+        src: &mut [Item],
+    ) {
+        let mut safety = policy.clone();
+        safety.recent_exchanges = 0;
+        safety.recent_work_units = 0;
+        self.mark_pins(events, active, &safety, src);
+        for item in src.iter_mut() {
+            item.mask_protected = item.pinned;
+        }
+        self.mark_pins(events, active, policy, src);
     }
     pub fn mark_pins(
         &self,

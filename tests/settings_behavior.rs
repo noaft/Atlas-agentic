@@ -405,12 +405,14 @@ fn compaction_policy_reloads_with_model_and_endpoint_precedence() {
     let source_id = effective.source.unwrap().source_id;
     let global = atlas_agentic::sessions::compaction::EventCompactionPolicy {
         auto_enabled: true,
+        mask_previous_cycles: false,
         request_batch_size: 2,
         ..Default::default()
     };
     let model_policy = atlas_agentic::sessions::compaction::EventCompactionPolicy {
         trigger_percent: 96,
         request_batch_size: 4,
+        mask_previous_cycles: true,
         ..global.clone()
     };
     saved.compaction.global = Some(global.clone());
@@ -517,4 +519,16 @@ fn old_compaction_policies_default_request_batch_size_and_reject_invalid_sizes()
         };
         assert!(invalid.validate().is_err());
     }
+}
+
+#[test]
+fn old_compaction_policy_defaults_cycle_masking_and_preserves_explicit_off() {
+    use atlas_agentic::sessions::compaction::EventCompactionPolicy;
+    let mut old = serde_json::to_value(EventCompactionPolicy::default()).unwrap();
+    old.as_object_mut().unwrap().remove("mask_previous_cycles");
+    let policy: EventCompactionPolicy = serde_json::from_value(old.clone()).unwrap();
+    assert!(policy.mask_previous_cycles);
+    old["mask_previous_cycles"] = serde_json::json!(false);
+    let policy: EventCompactionPolicy = serde_json::from_value(old).unwrap();
+    assert!(!policy.mask_previous_cycles);
 }

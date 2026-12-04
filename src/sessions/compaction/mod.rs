@@ -6,6 +6,7 @@ mod engine;
 mod generation;
 pub(crate) use drafts::DraftCache;
 mod ledger;
+pub(crate) mod masking;
 mod record_ops;
 mod records;
 pub(crate) use checkpoint::Frontier;
@@ -27,6 +28,8 @@ pub enum CompactionDepth {
 #[serde(deny_unknown_fields)]
 pub struct EventCompactionPolicy {
     pub auto_enabled: bool,
+    #[serde(default = "default_mask_previous_cycles")]
+    pub mask_previous_cycles: bool,
     pub trigger_percent: u64,
     pub target_percent: u64,
     #[serde(default = "default_compact_budget_percent")]
@@ -156,4 +159,8 @@ fn default_max_continuations() -> usize {
 
 fn default_request_batch_size() -> usize {
     EventCompactionPolicy::default().request_batch_size
+}
+
+fn default_mask_previous_cycles() -> bool {
+    EventCompactionPolicy::default().mask_previous_cycles
 }

@@ -257,7 +257,7 @@ fn record_compaction_and_join_preserve_evidence_in_the_next_provider_request() {
     let output = Rc::new(Cell::new(0));
     let joins = Rc::new(Cell::new(0));
     let chat_context = Rc::new(RefCell::new(String::new()));
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\ncompact_budget_percent=1").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\ncompact_budget_percent=1\nmask_previous_cycles=false").unwrap();
     let rt = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
         def,
         Box::new(Extractive {

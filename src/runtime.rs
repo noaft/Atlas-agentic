@@ -18,6 +18,10 @@ use crate::{
 struct ToolExecutionRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_item_id: Option<String>,
+    #[serde(skip)]
+    native_execution: bool,
+    #[serde(skip)]
+    bounded: bool,
     tool: String,
     args: serde_json::Value,
     success: bool,
@@ -25,13 +29,23 @@ struct ToolExecutionRecord {
 }
 
 impl ToolExecutionRecord {
+    fn can_mask_after_observed(&self) -> bool {
+        if !self.success || self.bounded {
+            return false;
+        }
+        if !self.native_execution {
+            return true;
+        }
+        crate::sessions::compaction::masking::completed_execution_body(&self.output)
+    }
     fn selected(
         mut self,
         sequence: u32,
         context: &dyn context::RuntimeContext,
         native_execution: bool,
     ) -> Result<Self, String> {
-        if let Some((id, output)) = context.canonical_evidence(
+        self.native_execution = native_execution;
+        if let Some((id, output, bounded)) = context.canonical_evidence(
             sequence,
             &self.tool,
             &self.args,
@@ -39,6 +53,7 @@ impl ToolExecutionRecord {
             &self.output,
             native_execution,
         )? {
+            self.bounded = bounded;
             self.source_item_id = Some(id);
             self.output = output;
         }
@@ -303,6 +318,8 @@ impl Runtime {
         callbacks: RuntimeAskCallbacks<'_>,
     ) -> Result<String, String> {
         let mut context = context::StaticContext {
+            reasoning_indices: vec![],
+            latest_cycle_start: 0,
             history: history.into(),
             activity_context,
         };
@@ -718,9 +735,13 @@ impl Runtime {
             };
             context.check_cancelled()?;
             self.execution_scope.check_open()?;
-            context.record_step("response_accepted", serde_json::json!({"callId":call_id}))?;
+            context.record_accepted_response(&call_id)?;
             if let Some(reasoning) = reasoning.filter(|text| !text.trim().is_empty()) {
                 context.record_reasoning(&call_id, agent.model_name(), &reasoning)?;
+            }
+            if agent.event_compaction_policy().mask_previous_cycles {
+                tool_results
+                    .retain(|record: &ToolExecutionRecord| !record.can_mask_after_observed());
             }
             model_retries = 0;
             protocol_repairs = 0;
@@ -867,6 +888,8 @@ impl Runtime {
                         tool_results.push(
                             ToolExecutionRecord {
                                 source_item_id: None,
+                                native_execution: false,
+                                bounded: false,
                                 tool: name.into(),
                                 args: control_args,
                                 success,
@@ -986,6 +1009,8 @@ impl Runtime {
                             tool_results.push(
                                 ToolExecutionRecord {
                                     source_item_id: None,
+                                    native_execution: false,
+                                    bounded: false,
                                     tool,
                                     args,
                                     success: false,
@@ -1040,6 +1065,8 @@ impl Runtime {
                             tool_results.push(
                                 ToolExecutionRecord {
                                     source_item_id: None,
+                                    native_execution: false,
+                                    bounded: false,
                                     tool: tool.clone(),
                                     args,
                                     success: false,
@@ -1154,6 +1181,8 @@ impl Runtime {
                                 tool_results.push(
                                     ToolExecutionRecord {
                                         source_item_id: None,
+                                        native_execution: false,
+                                        bounded: false,
                                         tool,
                                         args,
                                         success: true,
@@ -1182,6 +1211,8 @@ impl Runtime {
                                 tool_results.push(
                                     ToolExecutionRecord {
                                         source_item_id: None,
+                                        native_execution: false,
+                                        bounded: false,
                                         tool,
                                         args,
                                         success: false,
@@ -1277,6 +1308,8 @@ impl Runtime {
                     tool_results.push(
                         ToolExecutionRecord {
                             source_item_id: None,
+                            native_execution: false,
+                            bounded: false,
                             tool,
                             args,
                             success,

@@ -241,7 +241,7 @@ impl ModelProvider for LongTurn {
 fn active_turn_compacts_old_observed_selected_output_inside_the_actual_continuation() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConversationStore::at(dir.path().into());
-    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100\nauto_enabled=true\ntrigger_percent=52\ntarget_percent=35\nrecent_work_units=2").unwrap();
+    let def=LocalAgentDefinition::from_toml("name='fake'\ndisplay_name='Fake'\nmodel_provider='fake'\nmodel='fake'\nsystem_prompt='sys'\nconversation_title_prompt='title'\n[event_compaction]\nchunk_budget_percent=100\nmask_previous_cycles=false\nauto_enabled=true\ntrigger_percent=52\ntarget_percent=35\nrecent_work_units=2").unwrap();
     let chats = std::rc::Rc::default();
     let summaries = std::rc::Rc::default();
     let rt = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(

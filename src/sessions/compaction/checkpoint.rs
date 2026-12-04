@@ -426,8 +426,17 @@ impl Frontier {
         items: &[Item],
         exclude: Option<&str>,
     ) -> (Vec<ConversationMessage>, Vec<String>) {
+        self.render_selected(items, exclude, &Default::default())
+    }
+    pub(super) fn render_selected(
+        &self,
+        items: &[Item],
+        exclude: Option<&str>,
+        hidden: &std::collections::HashSet<String>,
+    ) -> (Vec<ConversationMessage>, Vec<String>) {
         let mut history: Vec<ConversationMessage> = vec![];
         let mut previous_raw = None;
+        let mut omission_shown = false;
         let mut raw = vec![];
         let root_at: HashMap<_, _> = self
             .view
@@ -444,6 +453,19 @@ impl Frontier {
                 }
                 previous_raw = None;
                 pos += n.source_item_ids.len();
+                continue;
+            }
+            if hidden.contains(&item.id) {
+                if !omission_shown {
+                    let mut marker = item.message.clone();
+                    marker.content = include_str!("../../../config/context-cycle-mask.txt")
+                        .trim()
+                        .into();
+                    history.push(marker);
+                    omission_shown = true;
+                }
+                previous_raw = None;
+                pos += 1;
                 continue;
             }
             let outside_continuation = matches!(

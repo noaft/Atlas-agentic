@@ -9,6 +9,7 @@ pub(super) struct SourceCache {
     pub items: Vec<Item>,
     pub frontier: Frontier,
     ledger: Ledger,
+    cycles: super::masking::CycleIndex,
 }
 impl SourceCache {
     pub fn refresh(
@@ -37,6 +38,7 @@ impl SourceCache {
         let checkpoint = delta.iter().any(|e| e.kind == "compaction_checkpoint");
         for e in &delta {
             self.ledger.observe(e);
+            self.cycles.observe(e);
             if overlay {
                 continue;
             }
@@ -63,6 +65,7 @@ impl SourceCache {
                     }
                 }
             }
+            self.cycles.stamp(&mut next);
             self.items.extend(next);
         }
         self.events.extend(delta);
@@ -70,7 +73,7 @@ impl SourceCache {
             self.items = projection::source_items(&self.events)?;
         }
         self.ledger
-            .mark_pins(&self.events, turn, policy, &mut self.items);
+            .mark_context_pins(&self.events, turn, policy, &mut self.items);
         if overlay || checkpoint {
             self.frontier = Frontier::load(&self.events, &self.items);
         }

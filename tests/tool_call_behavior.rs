@@ -1619,7 +1619,11 @@ fn runtime_sends_accumulated_tool_outputs_back_to_agent() {
     let workspace = tempfile::tempdir().unwrap();
     fs::write(workspace.path().join("note.txt"), "hello").unwrap();
     let runtime = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
-        definition(),
+        {
+            let mut def = definition();
+            def.event_compaction.mask_previous_cycles = false;
+            def
+        },
         Box::new(SequentialToolModel),
     ))]))
     .with_tools(ToolRegistry::new(vec![
@@ -2077,7 +2081,11 @@ fn runtime_returns_structured_inspection_pages_to_the_model() {
         Rc::clone(&requests),
     );
     let runtime = Runtime::new(AgentRegistry::new(vec![Box::new(LocalAgent::new(
-        definition(),
+        {
+            let mut def = definition();
+            def.event_compaction.mask_previous_cycles = false;
+            def
+        },
         Box::new(model),
     ))]))
     .with_tools(ToolRegistry::new(vec![

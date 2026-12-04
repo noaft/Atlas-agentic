@@ -79,13 +79,24 @@ latch and block further mutations at checked runtime boundaries.
 
 Provider-returned reasoning text is stored separately in `model_reasoning` after
 response acceptance. It is excluded from transcript messages and streamed answer
-previews. Model history includes it in source order as historical deliberation,
-not action evidence. Current-turn reasoning is included in subsequent tool/wakeup
+previews. Unmasked model history includes it in source order as historical deliberation,
+not action evidence. Effective inference uses the configured latest-cycle window;
+raw journal inspection still returns all retained reasoning. Current-turn reasoning is included in subsequent tool/wakeup
 continuations and pinned during that active turn; older reasoning is eligible
 for ordinary record compaction. It participates in request counts and source
 fingerprints. Native thinking metadata remains display/activity metadata only.
 Truncation and credential redaction follow the existing private event policy.
 No thinking is reconstructed for older sessions that did not retain it.
+
+Cycle identity is RAM-only projection metadata derived from protocol-accepted
+call IDs, reasoning events and originating tool requests, scoped by turn/run.
+Delayed results keep their original request's cycle. A known legacy turn without
+accepted-call markers can supply a conservative tool-cycle fallback; unknown
+origins remain visible. Full projection and incremental source indexing use the
+same rules. Cycle identity and masking flags are not added to source fingerprints
+or saved event schemas. Masked history IDs are excluded from frozen child read
+grants; raw event/source coverage is never rewritten by masking. The omission
+marker is configured in `config/context-cycle-mask.txt`.
 
 Projection preserves ordered user inputs, assistant answers and failed or
 interrupted turns. A failed turn without assistant content can display an empty
