@@ -66,7 +66,7 @@ when explicitly supported and authorized. Test path safety and stale approvals.
 
 `exec_command` is intentionally unrestricted; `ripgrep` accepts approved absolute
 roots outside the workspace. Preserve their separate authorization contracts in
-[file and computer tools](docs/architecture/file-and-computer-tools.md).
+[file and computer tools](docs/contracts/file-and-computer-tools.md).
 
 ## 10. Make small changes
 

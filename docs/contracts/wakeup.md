@@ -1,6 +1,6 @@
 # Wakeup: managed tool execution
 
-Status: hard/lazy tool execution implemented and verified on 2026-11-13. See [Tool execution control](tool-execution-control.md) for the approved
+Status: hard/lazy tool execution implemented and verified on 2026-11-13. See [Tool execution control](../decisions/tool-execution-control.md) for the approved
 architecture and acceptance criteria. Desktop user input during an active turn
 is covered by [Live chat input and Stop](live-chat-input.md).
 

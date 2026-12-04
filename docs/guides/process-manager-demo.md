@@ -2,7 +2,7 @@
 
 These examples demonstrate command lifetime and native ownership. Command
 `lifetime: job/background` is separate from execution wake_up cadence; see the
-[hard/lazy architecture](../architecture/tool-execution-control.md). User-message queuing
+[hard/lazy architecture](../decisions/tool-execution-control.md). User-message queuing
 while a turn is active is outside this implementation.
 
 ## 1. Demo without a model or API key
@@ -97,4 +97,4 @@ job unfinished. Never promise that a job's dev server survives final.
   manager. Processes are not restored after restart, and allocating a native scope
   does not create conversation history.
 
-Details: [Process sessions](../architecture/process-sessions.md).
+Details: [Process sessions](../contracts/process-sessions.md).

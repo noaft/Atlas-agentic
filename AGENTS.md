@@ -9,6 +9,8 @@ automatic routing is planned. A future router selects an agent; the selected age
 
 Read [RULE.md](RULE.md) before changing agent, provider, runtime, router, or tool
 architecture. Read the relevant contracts below before editing that subsystem.
+For system-level behavior and rationale, start with the
+[architecture overview](docs/architecture/README.md).
 
 ## Repository map
 
@@ -32,17 +34,17 @@ Read only the areas relevant to the change; cross-cutting work may need several.
 
 | Change area | Required reference |
 | --- | --- |
-| Tool execution, wakeups, results, cancellation | [Execution decisions](docs/architecture/tool-execution-control.md), [Wakeup protocol](docs/architecture/wakeup.md) |
-| Shell commands, quotas, resource ownership | [Process sessions](docs/architecture/process-sessions.md) |
-| File helpers, search, computer input/capture | [File and computer tools](docs/architecture/file-and-computer-tools.md) |
-| MCP config, transports, OAuth, Settings checks | [MCP contracts](docs/architecture/mcp.md) |
-| Skill discovery, creation, imports, Settings | [Skill contracts](docs/architecture/skills.md) |
-| Child agents, grants, reports, slash dispatch | [Delegated agents](docs/architecture/delegated-agents.md) |
-| Providers, profiles, discovery, limits, usage | [Model provider contracts](docs/architecture/model-providers.md) |
-| History, memory, compaction, progress, repair | [Conversation contracts](docs/architecture/conversations.md), [Record generation](docs/architecture/record-generation.md) |
-| Session journals, event cursors, debug logs, observability policy | [Session and log contracts](docs/architecture/sessions.md) |
-| Desktop state, task dispatch, workspace, IME | [Desktop contracts](docs/architecture/desktop-state.md) |
-| Queuing, steering, interruptible inference, Stop | [Live chat input](docs/architecture/live-chat-input.md) |
+| Tool execution, wakeups, results, cancellation | [Execution decisions](docs/decisions/tool-execution-control.md), [Wakeup protocol](docs/contracts/wakeup.md) |
+| Shell commands, quotas, resource ownership | [Process sessions](docs/contracts/process-sessions.md) |
+| File helpers, search, computer input/capture | [File and computer tools](docs/contracts/file-and-computer-tools.md) |
+| MCP config, transports, OAuth, Settings checks | [MCP contracts](docs/contracts/mcp.md) |
+| Skill discovery, creation, imports, Settings | [Skill contracts](docs/contracts/skills.md) |
+| Child agents, grants, reports, slash dispatch | [Delegated agents](docs/contracts/delegated-agents.md) |
+| Providers, profiles, discovery, limits, usage | [Model provider contracts](docs/contracts/model-providers.md) |
+| History, memory, compaction, progress, repair | [Conversation contracts](docs/contracts/conversations.md), [Record generation](docs/contracts/record-generation.md) |
+| Session journals, event cursors, debug logs, observability policy | [Session and log contracts](docs/contracts/sessions.md) |
+| Desktop state, task dispatch, workspace, IME | [Desktop contracts](docs/contracts/desktop-state.md) |
+| Queuing, steering, interruptible inference, Stop | [Live chat input](docs/contracts/live-chat-input.md) |
 | Native Vietnamese input on WSLg | [UniKey reproduction and workaround](docs/platforms/wslg-unikey.md) |
 | CI, checks, toolchains | [Development guide](docs/guides/development.md) |
 | Windows tags, packaging, publication | [Windows release guide](docs/guides/windows-release.md) |
@@ -113,7 +115,9 @@ native Windows/macOS behavior. Review documentation links after moving content.
   owning reference, or add one and link it from the documentation index when none
   exists. For documentation-only changes, the changed document satisfies this rule.
 - Keep `README.md` for quick start, `RULE.md` for coding rules, and `VISION.md` for
-  direction. Put detailed contracts in `docs/` and link them from this guide and
+  direction. Put system-level explanations in `docs/architecture/`, precise contracts in
+  `docs/contracts/`, and approved decision history in `docs/decisions/`. Link them
+  from this guide and
   [the documentation index](docs/README.md). Update the owning reference when
   behavior changes; avoid copying its full contract into multiple documents.
 - Distinguish implemented behavior, approved designs, and proposals. Writing a

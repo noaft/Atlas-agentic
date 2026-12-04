@@ -51,11 +51,11 @@ Do not guarantee cleanup after every crash, power loss, or deliberate containmen
 
 ## Current contracts
 
-- [Process sessions](process-sessions.md): arguments, lifetimes, output/cursors,
+- [Process sessions](../contracts/process-sessions.md): arguments, lifetimes, output/cursors,
   quotas, draft ownership, OS containment, and source files.
-- [Wakeup](wakeup.md): execution tracking, scheduling, final guards, persistence,
+- [Wakeup](../contracts/wakeup.md): execution tracking, scheduling, final guards, persistence,
   cancellation, and restart recovery.
-- [Delegated agents](delegated-agents.md): child ownership, grants, and reports.
-- [Desktop state](desktop-state.md) and [Live chat input](live-chat-input.md): UI,
+- [Delegated agents](../contracts/delegated-agents.md): child ownership, grants, and reports.
+- [Desktop state](../contracts/desktop-state.md) and [Live chat input](../contracts/live-chat-input.md): UI,
   workspace authority, queues, steering, and Stop.
 - [Process demo](../guides/process-manager-demo.md): no-key ownership walkthrough.

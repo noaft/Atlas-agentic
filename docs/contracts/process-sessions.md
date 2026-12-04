@@ -1,10 +1,10 @@
 # Process sessions in Atlas
 
 Status: desktop manager with per-chat ownership implemented on 2026-11-09.
-See [Tool/resource lifecycle](tool-resource-lifecycle.md) for decisions and ownership,
+See [Tool/resource lifecycle](../decisions/tool-resource-lifecycle.md) for decisions and ownership,
 and the [process manager walkthrough](../guides/process-manager-demo.md) to try it.
 
-The architecture approved on 2026-11-13 is [Tool execution control and hard/lazy](tool-execution-control.md).
+The architecture approved on 2026-11-13 is [Tool execution control and hard/lazy](../decisions/tool-execution-control.md).
 Every tool receives a common execution record; ProcessManager continues to manage
 OS processes underneath. The replacement is implemented and verified. Command
 `lifetime: job/background` below is separate from hard/lazy wake_up cadence.

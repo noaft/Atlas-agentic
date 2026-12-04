@@ -12,7 +12,7 @@ Users can invoke a saved agent with `/name task`; Atlas can also delegate with
 explicit tool grants, fork/task-only context, and wait/parallel execution.
 Child agents have scoped approvals and inline reports, without independent
 cross-run memory. See the [current features](README.md#features) and
-[delegation contracts](docs/architecture/delegated-agents.md).
+[delegation contracts](docs/contracts/delegated-agents.md).
 
 Automatic routing is not implemented. Atlas remains the default entry agent.
 

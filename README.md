@@ -53,7 +53,7 @@ commands, and troubleshooting.
   Send and Stop share one button: an empty input shows Stop while Atlas is working.
   **Stop** retains the displayed partial answer and pauses the queue; remove queued
   messages or select Resume when ready. Queues are not restored after reload.
-  See [Live chat input and Stop](docs/architecture/live-chat-input.md).
+  See [Live chat input and Stop](docs/architecture/live-chat.md).
 - **Models:** DeepSeek, OpenAI, Anthropic, Gemini, and OpenAI-compatible endpoints.
 - **Files and coding:** search, read by line range, paginate directory listings,
   create, patch, move, copy, and delete files.
@@ -125,9 +125,12 @@ npm --prefix desktop run build
 
 ## Documentation
 
+- [Architecture](docs/architecture/README.md): event storage, tool management,
+  live chat and compaction, with reasons and tradeoffs.
+
 - [Detailed reference](docs/guides/reference.md): provider configuration, tools,
   Skills, MCP, memory, storage paths, and logs.
-- [Delegated agents](docs/architecture/delegated-agents.md): definitions, tools, runs and reports.
+- [Delegated agents](docs/contracts/delegated-agents.md): definitions, tools, runs and reports.
 - [Process demo](docs/guides/process-manager-demo.md): try command sessions without
   provider credentials.
 - [Documentation index](docs/README.md), including the Vietnamese input fix for WSLg.
@@ -135,6 +138,6 @@ npm --prefix desktop run build
 
 
 For a no-key tool-execution demo, run `cargo run --example wakeup`. See the
-[Wakeup protocol](docs/architecture/wakeup.md) for scheduling and durable results,
-and [direct agent commands](docs/architecture/delegated-agents.md#direct-desktop-commands)
+[Wakeup protocol](docs/contracts/wakeup.md) for scheduling and durable results,
+and [direct agent commands](docs/contracts/delegated-agents.md#direct-desktop-commands)
 for `/name task` behavior and naming rules.

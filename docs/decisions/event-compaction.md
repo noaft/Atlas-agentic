@@ -2,14 +2,14 @@
 
 **Trạng thái:** Đây là thiết kế đã duyệt ngày 28/11/2026, được giữ làm tài liệu
 lịch sử. Hợp đồng triển khai hiện hành mô tả Target, record, Keep/Drop/Join và
-các giới hạn trong [conversation](conversations.md#building-model-input), schema
-checkpoint trong [session](sessions.md), và cấu hình trong [User
-Settings](desktop-state.md#compaction-settings). Các mặc định, cấu trúc summary
+các giới hạn trong [conversation](../contracts/conversations.md#building-model-input), schema
+checkpoint trong [session](../contracts/sessions.md), và cấu hình trong [User
+Settings](../contracts/desktop-state.md#compaction-settings). Các mặc định, cấu trúc summary
 và fan-in của bản thiết kế cũ chỉ áp dụng cho bối cảnh của tài liệu này. Kiểm
 thử với provider giả kiểm tra việc giữ bằng chứng trong request kế tiếp.
 Benchmark chất lượng, chi phí và độ trễ với model production được hoãn.
 
-Đối chiếu với hợp đồng hiện hành: [session](sessions.md), [context hội thoại](conversations.md), [live input](live-chat-input.md), [wakeup](wakeup.md), [provider](model-providers.md), [delegation](delegated-agents.md). Thiết kế này được duyệt theo yêu cầu “Xong rồi triển khai đi bro”; trạng thái thực hiện được ghi riêng trong các hợp đồng hiện hành.
+Đối chiếu với hợp đồng hiện hành: [session](../contracts/sessions.md), [context hội thoại](../contracts/conversations.md), [live input](../contracts/live-chat-input.md), [wakeup](../contracts/wakeup.md), [provider](../contracts/model-providers.md), [delegation](../contracts/delegated-agents.md). Thiết kế này được duyệt theo yêu cầu “Xong rồi triển khai đi bro”; trạng thái thực hiện được ghi riêng trong các hợp đồng hiện hành.
 
 ## 1. Những điểm đã thống nhất và những điểm đang đề xuất
 

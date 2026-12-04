@@ -230,13 +230,13 @@ cargo run --example process_sessions
 ```
 
 See [the demo and Tauri walkthrough](../../docs/guides/process-manager-demo.md),
-[session API](../../docs/architecture/process-sessions.md), and the
-[approved resource lifecycle design](../../docs/architecture/tool-resource-lifecycle.md).
+[session API](../contracts/process-sessions.md), and the
+[approved resource lifecycle design](../decisions/tool-resource-lifecycle.md).
 Project documentation and draft-review rules are listed in [docs](../../docs/README.md).
 
 ## Tool execution and wakeups
 
-The implemented [hard/lazy execution architecture](../architecture/tool-execution-control.md)
+The implemented [hard/lazy execution architecture](../decisions/tool-execution-control.md)
 tracks every tool through a common manager, with top-level `wake_up` separate from
 tool arguments. Hard intervals are at least 0.1 seconds and strictly below 30; lazy
 uses 600 seconds, with completion/error notifications delivered immediately.
@@ -245,13 +245,13 @@ Omitted wake_up defaults to hard every two seconds; these defaults come from
 root’s `tool-executions/`, with independently bounded journal/trash collections
 (default 128 records and 12 MiB each). Restart recovery marks unfinished records
 interrupted without restoring handles or replaying tools.
-Implementation is verified. See the [Wakeup protocol](../architecture/wakeup.md)
+Implementation is verified. See the [Wakeup protocol](../contracts/wakeup.md)
 for controls, bounded reads, and persistence details. Legacy execution job/task
 envelopes are rejected with a migration error. Required tool work must be resolved before
 a final answer; lazy is not permission to leave it unfinished. Command
 `lifetime: job/background` remains a separate cleanup policy. Desktop supports
 queued messages, active-turn supplements, and steering; see
-[Live chat input and Stop](../architecture/live-chat-input.md).
+[Live chat input and Stop](../contracts/live-chat-input.md).
 
 ## Skills
 
@@ -605,7 +605,7 @@ then `call_agent` with task, caller-selected tools, context_mode and execution_m
 Desktop shows active runs, independent tool approvals, and reports inline in chat.
 Use `/name task` to address a saved agent directly for one turn without a parent
 Atlas model call. The next ordinary message goes to Atlas.
-See [the delegation reference](../architecture/delegated-agents.md) for storage,
+See [the delegation reference](../contracts/delegated-agents.md) for storage,
 limits, CLI lifetime, cancellation semantics and report paging.
 
 ## Session journals and debug policy
@@ -614,7 +614,7 @@ Accepted chats use one complete JSON file at
 `sessions/YYYY/MM/DD/HHMMSSffffff_<session-uuid>.json` under the data root.
 This is the authoritative chat source, with no separate conversation, Activity
 or memory writes. Technical diagnostic logs remain separate and rotating. See the
-[session and log contract](../architecture/sessions.md) for layout, recovery,
+[session and log contract](../contracts/sessions.md) for layout, recovery,
 context cursors and privacy. Defaults live in `config/observability.toml`;
 `ATLAS_OBSERVABILITY_CONFIG` can select a complete replacement TOML policy.
 
@@ -633,5 +633,5 @@ use a 90% automatic trigger, a 20% compact context budget, and a 10% source chun
 budget. CLI and desktop use the same saved settings. Configure the model capacity
 if the provider does not report it. Compaction reduces model input and keeps the
 original transcript, including failures and unknown outcomes, available to read.
-See the [current compaction contract](../architecture/conversations.md#building-model-input)
-and [session storage contract](../architecture/sessions.md).
+See the [current compaction contract](../contracts/conversations.md#building-model-input)
+and [session storage contract](../contracts/sessions.md).

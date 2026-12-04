@@ -53,7 +53,7 @@ Known child model limits are checked before each model request, including repair
 
 ## Execution and lifecycle
 
-The implemented [hard/lazy architecture](tool-execution-control.md) unifies
+The implemented [hard/lazy architecture](../decisions/tool-execution-control.md) unifies
 tool-execution tracking and final-answer guards; implementation is verified. The `call_agent` argument `execution_mode: wait/parallel`
 below controls child invocation behavior; it is distinct from the removed
 execution-envelope `job/task` modes and from wake_up cadence. Child ownership is preserved through execution adapters. A parent cannot finalize

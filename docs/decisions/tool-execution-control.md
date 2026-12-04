@@ -2,11 +2,11 @@
 
 Status: **design approved by the user on 2026-11-13; tool-only implementation verified**.
 This document records the approved tool-execution architecture. It replaces the
-former `execution.mode: job/task` protocol. [Wakeup](wakeup.md) describes the
+former `execution.mode: job/task` protocol. [Wakeup](../contracts/wakeup.md) describes the
 current protocol. The hard/lazy protocol, unified execution tracking, and bounded durable records
 are implemented and verified.
 User-message queuing during an active turn is implemented separately; see
-[Live chat input and Stop](live-chat-input.md). It is outside
+[Live chat input and Stop](../contracts/live-chat-input.md). It is outside
 this implementation.
 
 ## 1. Main decisions
@@ -71,13 +71,13 @@ authority; model arguments cannot choose a chat owner.
 
 ## 3. Protocol and scheduler reference
 
-[Wakeup](wakeup.md#model-protocol) owns the current envelopes, control arguments,
-interval defaults, and compatibility rules. Its [scheduler contract](wakeup.md#scheduler-and-mailbox)
+[Wakeup](../contracts/wakeup.md#model-protocol) owns the current envelopes, control arguments,
+interval defaults, and compatibility rules. Its [scheduler contract](../contracts/wakeup.md#scheduler-and-mailbox)
 owns deadline generations, single-consumer delivery, coalescing, priority, and
 acknowledgement. Keep protocol changes there rather than maintaining a second copy.
 
 The active-turn inbox can interrupt waits at safe boundaries; it does not replace
-tool scheduling or native cancellation authority. See [Live chat input](live-chat-input.md).
+tool scheduling or native cancellation authority. See [Live chat input](../contracts/live-chat-input.md).
 
 ## 4. Verification responsibility and final answers
 
@@ -112,7 +112,7 @@ Keep images, credentials, and approval tokens out of artifacts.
 Restart recovers unfinished actions as interrupted with potentially unknown
 outcomes. It restores evidence, never live process/agent handles. Draft promotion
 preserves ownership; chat deletion stops owned resources and prevents late saves.
-The [Wakeup persistence contract](wakeup.md#output-and-persistence) owns journal
+The [Wakeup persistence contract](../contracts/wakeup.md#output-and-persistence) owns journal
 leases, quotas, bounded reads, redaction, and archived-child recovery details.
 
 ## 6. Cancellation, limits, and permissions
@@ -142,7 +142,7 @@ Command `lifetime: job/background`, child `execution_mode: wait/parallel`, built
 conversation tasks, and MCP Tasks remain separate concepts. A parent's active
 call_agent execution still prevents an early final answer.
 
-See [Wakeup](wakeup.md) for operational details, source files, and the dated
+See [Wakeup](../contracts/wakeup.md) for operational details, source files, and the dated
 implementation verification record. The checklist below describes required coverage.
 
 Required implementation verification:
@@ -160,7 +160,7 @@ Required implementation verification:
 
 ## Compatibility and recovered evidence
 
-See [Await compatibility](wakeup.md#await-compatibility) and
-[Retired child scopes](wakeup.md#retired-child-scopes-and-recovered-evidence).
+See [Await compatibility](../contracts/wakeup.md#await-compatibility) and
+[Retired child scopes](../contracts/wakeup.md#retired-child-scopes-and-recovered-evidence).
 Those sections are the authoritative contracts for legacy `yield_ms` and
 read-only descendant evidence after restart.

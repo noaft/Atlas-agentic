@@ -1,7 +1,7 @@
 # Live chat input and stopping responses
 
 Status: implemented for desktop chat. Tool wakeup policy remains as described in
-[Tool execution control](tool-execution-control.md).
+[Tool execution control](../decisions/tool-execution-control.md).
 
 ## User behavior
 
